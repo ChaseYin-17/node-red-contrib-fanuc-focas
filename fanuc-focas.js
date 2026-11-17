@@ -31,7 +31,10 @@ try {
                           // tier-1/2 reads
                           'readcncid', 'readzofsinfo', 'readzofs', 'readseqnum',
                           'readcommand', 'readproginfo', 'readpm_item',
-                          'readblkcount', 'gettimer', 'statinfo2', 'readpmc']) {
+                          'readblkcount', 'gettimer', 'statinfo2', 'readpmc',
+                          // software / PMC title / group tool data
+                          'readsyssoft3', 'readpmctitle', 'read2tlifedata',
+                          'readzofsall']) {
         if (typeof Focas.prototype[method] !== 'function') {
             throw new Error(
                 `focas.js has no Focas.prototype.${method}. ` +
@@ -317,6 +320,8 @@ async function fnToolLife(focas, log) {
         .filter(g => g.n_tool > 0)          // a group with no tools has no life to report
         .map(g => makeToolGroup(g, usingGroup));
 
+    await attachGeometryZ(focas, groups, log);
+
     return {
         group_count:     groupCount,
         max_group:       info.max_group,
@@ -330,6 +335,70 @@ async function fnToolLife(focas, log) {
         most_used_group: pickMostUsedGroup(groups),
     };
 }
+
+// ── GeometryZ: each group's Z geometry offset, the tool-change signal ─────────
+// The platform infers an actual tool change ONLY from this value changing, so a group
+// whose Z cannot be resolved must stay null — "0" would read as a real offset of zero
+// and a null-as-zero would invent a change on every poll.
+//
+// Two reads, in this order:
+//   1. cnc_rd2tlifedata  → the group's current tool, giving h_code (length offset no.)
+//   2. cnc_rdtofsr       → the offset table, giving that number's Z geometry value
+//
+// h_code is preferred over tool_num because it is the number the machine actually
+// applies; on this controller both read 1 for group 1, but they are different fields
+// and only h_code is the compensation number. Matching on tool_num when h_code is 0
+// is the fallback, matching what the collector does.
+//
+// Both reads are best effort: without the tool-life option, or on a machine whose
+// offset table is not readable, the groups simply keep GeometryZ null.
+async function attachGeometryZ(focas, groups, log) {
+    if (!groups.length) return;
+
+    // The offset table is one read, shared by every group. Its type labels are per
+    // machine (M series has tool length, T series has Z), so the Z column is resolved
+    // by label rather than by a hard-coded index.
+    let offsets = null;
+    try { offsets = await fnToolOffsets(focas); }
+    catch (e) { log('tool_life.tool_offsets_for_geometry', e); }
+    if (!offsets) return;
+
+    const byNumber = new Map();
+    for (const entry of offsets.offsets) byNumber.set(entry.number, entry);
+
+    // The Z column is resolved by LABEL, not by a fixed type index: M series calls it
+    // "tool length geometry" and T series "Z geometry", under different type numbers.
+    const zType = (offsets.types || []).find(t => Z_GEOMETRY_LABELS.has(t.label));
+    if (!zType) return;               // machine has no Z geometry column at all
+
+    for (const group of groups) {
+        let tool = null;
+        try { tool = await focas.read2tlifedata(group.group, 0); }
+        catch (e) {
+            // EW_NUMBER is the normal answer for a group with no current tool; the
+            // rest are logged. Either way the group keeps a null GeometryZ.
+            if (!/EW_NUMBER/.test(String(e && e.message || e)))
+                log(`tool_life.rd2tlifedata(${group.group})`, e);
+        }
+        if (!tool) continue;
+
+        const number = tool.h_code > 0 ? tool.h_code : tool.tool_num;
+        if (number <= 0) continue;
+
+        const entry = byNumber.get(number);
+        if (!entry) continue;
+        const value = entry.values[zType.type];
+        if (!value || value.raw === null || value.raw === undefined) continue;
+
+        group.geometry_z = value.value.toFixed(value.dec);
+        group.geometry_z_offset = number;
+    }
+}
+
+// The labels that carry the Z (tool length) geometry compensation, per machine type.
+// M series: "tool length geometry". T series: "Z geometry". A 30i milling-turning
+// composite reports both, and Z is the turning one.
+const Z_GEOMETRY_LABELS = new Set(['tool length geometry', 'Z geometry']);
 
 async function fnAlarmMessages(focas, cncSeries) {
     const group = almSeriesGroup(focas, cncSeries);
@@ -446,9 +515,33 @@ async function fnToolOffsets(focas) {
         ofs_type: info.ofs_type,
         memory:   info.memory,
         use_no:   info.use_no,
+        // The unit comes from parameter 5001 bit 0 (input unit: 0 = metric, 1 = inch),
+        // the same source the collector reads for its tool-offset tables. Read here
+        // rather than in the caller so every consumer of Tool Offsets gets it: a raw
+        // 129965 with no unit cannot be shown as a length.
+        //
+        // Best effort. A controller that will not answer the parameter leaves unit ''
+        // and says so in `unit_source`, rather than reporting "mm" by default —
+        // a wrong unit is worse than an unknown one.
+        unit:        await readLengthUnit(focas),
+        unit_source: 'parameter 5001 bit 0',
         types:    TYPES.map(t => ({ type: t, label: focas.tofsTypeName(t) })),
         offsets,
     };
+}
+
+// Parameter 5001 bit 0 is the input unit: 0 = metric (mm), 1 = inch.
+// Returns 'mm' / 'inch', or '' when the parameter cannot be read.
+async function readLengthUnit(focas) {
+    try {
+        const p = await focas.readparam3(ALLAXIS, 5001);
+        const rec = p && p[5001];
+        const raw = rec && rec.data && rec.data[0];
+        if (raw === null || raw === undefined) return '';
+        return (Number(raw) & 1) ? 'inch' : 'mm';
+    } catch (e) {
+        return '';
+    }
 }
 
 async function fnAxesData(focas, axisType) {
@@ -562,16 +655,61 @@ async function fnMachineId(focas) {
     return { cncid: id.hex, cncid_values: id.values };
 }
 
+// The system software list — series/version per software id. This is a low-frequency
+// read (the platform asks for it every 30 minutes): a controller reports ~20 entries
+// and almost never changes between polls.
+async function fnSystemSoftware(focas) {
+    const list = await focas.readsyssoft3();
+    return {
+        software: list.map(s => ({ id: s.id, series: s.series, edition: s.edition })),
+        count: list.length,
+    };
+}
+
+// The PMC title: machine-tool builder, model, and the NC/PMC type string. Like the
+// software list this is effectively static — it is what makes the platform's device
+// row show "DMG MORI / NH DMU SERIES" instead of a bare machine id.
+async function fnPmcTitle(focas) {
+    return await focas.readpmctitle();
+}
+
 // Work-zero offsets: the count, then one value per offset per axis. The axis count
 // comes from the controller, never from the configured maximum.
 async function fnWorkZeroOffsets(focas, maxAxis) {
     const info = await focas.readzofsinfo();
+    // cnc_rdzofsinfo reports the NUMBER of offsets available, and the spec numbers them
+    // 0..use_no-1: 0 is the external work zero, 1..6 are G54..G59, 7.. are G54.1Pn.
+    // Measured on this 31i: use_no = 307, number 306 answers, number 307 is EW_NUMBER.
+    // So the loop is 0..use_no-1 — starting at 1 drops the external offset, and running
+    // to use_no requests one number that does not exist.
     const useNo = Math.max(0, info.use_no | 0);
     const axes = Math.max(1, maxAxis | 0);
 
     const offsets = [];
-    for (let n = 1; n <= useNo; n++) {
+    for (let n = 0; n < useNo; n++) {
         const entry = { number: n, values: {} };
+
+        // ALL_AXIS first: one round trip per offset instead of one per axis. On a
+        // 307-offset 5-axis table that is 307 calls rather than 1535 — measured 21.5 s
+        // against ~4 s. A controller that refuses ALL_AXIS answers null and falls
+        // through to the per-axis path below, so this is a pure speed-up.
+        //
+        // A THROW here is not a refusal — it is a fault in this file, and swallowing it
+        // would silently turn the speed-up into a 21-second path that still returns the
+        // right answer. Propagate it so the bug surfaces instead of costing every poll.
+        const all = await focas.readzofsall(n);
+
+        if (all && all.length >= axes) {
+            for (let a = 1; a <= axes; a++) {
+                const r = all[a - 1];
+                entry.values[a] = r
+                    ? { value: r.value, raw: r.raw, dec: r.dec, unit: r.unit }
+                    : null;
+            }
+            offsets.push(entry);
+            continue;
+        }
+
         for (let a = 1; a <= axes; a++) {
             try {
                 const r = await focas.readzofs(n, a);
@@ -784,14 +922,24 @@ async function fnAll(focas, runModes, cncSeries, log) {
     // Each field is read independently: one failing function degrades that field to null
     // instead of blanking the whole snapshot.
     //
-    // The payload carries NO error channel. A failed field is `null` and the reason goes
-    // to the Node-RED log through `log`, so the payload stays pure data — a consumer can
-    // map it straight onto OPC UA / MQTT / a database without filtering out a diagnostic
-    // key. `null` means "not read"; `[]` means "read cleanly, found nothing"; a number
-    // means the controller reported that number.
+    // A failed field is `null` and the reason goes BOTH to the Node-RED log through
+    // `log` and to `errors` on the payload, keyed by field name:
+    //
+    //     errors: { active_alarms: { code: 6, name: 'EW_NOOPT', error: '…' } }
+    //
+    // The error channel is additive: `null` still means "not read", `[]` means "read
+    // cleanly, found nothing", and a number means the controller reported that number.
+    // A consumer that ignores `errors` behaves exactly as before; one that reads it can
+    // tell EW_NOOPT ("option not fitted") from EW_HANDLE ("session lost"), which the
+    // log alone cannot deliver to a remote MQTT consumer.
+    //
+    // `code` is the CNC's status word, absent when the failure was not a CNC status
+    // (a malformed reply, a socket fault) — the consumer must not read a missing code
+    // as 0.
+    const errors = {};
     const read = async (key, fn) => {
         try { return await fn(); }
-        catch (e) { log(key, e); return null; }
+        catch (e) { log(key, e); errors[key] = describeReadError(e); return null; }
     };
 
     const status  = await read('machine_state',      () => fnStatusInfo(focas, runModes));
@@ -825,6 +973,13 @@ async function fnAll(focas, runModes, cncSeries, log) {
     const calendar  = await read('calendar',         () => fnCalendar(focas));
     const status2   = await read('machine_state_ext', () => fnStatusInfo2(focas, runModes));
 
+    // Runtime context. Both are static in practice and each is one round trip, so they
+    // belong in the snapshot: the platform reads this topic every 30 minutes anyway.
+    // They are kept separate from `controller` because `controller` is cnc_sysinfo,
+    // which says what the CNC is, while these say which machine it is bolted to.
+    const software  = await read('system_software',  () => fnSystemSoftware(focas));
+    const pmcTitle  = await read('pmc_title',        () => fnPmcTitle(focas));
+
     return {
         controller:       sysinfo,
         machine_id:       machineId,
@@ -837,6 +992,8 @@ async function fnAll(focas, runModes, cncSeries, log) {
         maintenance:      maint,
         block_count:      blkcount,
         calendar:         calendar,
+        system_software:  software,
+        pmc_title:        pmcTitle,
         timers,
         part_count:       parts,
         feedrate_spindle: { actual_feedrate_mm_min: feed, actual_spindle_rpm: spindle },
@@ -846,13 +1003,32 @@ async function fnAll(focas, runModes, cncSeries, log) {
         active_alarms:    alarms,
         alarm_status:     almstat,
         pmc_alarms:       pmcalm,
+        // Only the fields that actually failed. An empty object means every field was
+        // read — the same thing an all-clear `errors: {}` would say, without making a
+        // consumer test for absence.
+        errors,
     };
 }
 
+// Turn a reader's exception into the { code, name, error } a consumer can act on.
+//
+// Readers throw plain Errors whose message is built by reqErr():
+//     "cnc_rdalmmsg: CNC returned EW_NOOPT (6)"
+//     "cnc_rdgrpinfo4: unexpected reply frame 0x2103"
+// The status word is therefore only recoverable from the text — which is why it is
+// parsed here, at the one place every failed field passes through.
+function describeReadError(e) {
+    const message = String((e && e.message) || e || '');
+    const m = /CNC returned (EW_[A-Z0-9_]+) \((-?\d+)\)/.exec(message);
+    return m
+        ? { code: parseInt(m[2], 10), name: m[1], error: message }
+        : { error: message };
+}
+
 // ── Main dispatcher ───────────────────────────────────────────────────────────
-// `log(key, err)` receives the reason a field could not be read. The payload carries
-// no error channel, so this is where that information goes instead — the node passes
-// its own logger, and a standalone caller can pass a no-op.
+// `log(key, err)` receives the reason a field could not be read. For `all` the same
+// information is also on the payload as `errors`; a single-function read throws, so
+// its caller sees the error object directly.
 async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}) {
     const focas    = new Focas(ip, port);
     const runModes = cnc_series === '15' ? RUN_MODES_15 : RUN_MODES_16;
@@ -887,6 +1063,8 @@ async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}
             case 'maintenance':    result = await fnMaintenance(focas);            break;
             case 'block_count':    result = await fnBlockCount(focas);             break;
             case 'calendar':       result = await fnCalendar(focas);               break;
+            case 'system_software': result = await fnSystemSoftware(focas);        break;
+            case 'pmc_title':      result = await fnPmcTitle(focas);               break;
             case 'status_info2':   result = await fnStatusInfo2(focas, runModes); break;
             case 'pmc_read':       result = await fnPmcRead(focas, params);        break;
             case 'all':

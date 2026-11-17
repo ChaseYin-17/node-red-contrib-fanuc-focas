@@ -54,8 +54,20 @@ const SVMETER_CURRENT = 3; // FN_SVMETER reading: load current (Ampere)
 // per spindle (load meter, then motor speed). The decimal position sits at +6 —
 // the official library decodes it there (it reports dec=0 for a load meter, where
 // the field at +4 would have given 10).
+//
+// Measured 2026-11-17 on the 31i at 10.192.232.189: `0x40[0,-1]` and `0x40[1,-1]`
+// each answer a 64-byte buffer whose FIRST record holds the real value
+// (`00 00 01 f1 | 00 0a | 00 00 | 47 34 30 41 …` = 497, unit 10, dec 0 for load;
+// `00 00 05 b6 …` = 1462 for motor speed, matching cnc_acts in magnitude). The bytes
+// past the first 8 are not records — they carry the spindle label as ASCII ("G40A")
+// and padding — so the stride is 8, the same as the servo meter, and `count` (the
+// controller's spindle count) is what bounds the read.
+//
+// This was 16, which read record 0 correctly and every later one out of the padding;
+// on a single-spindle machine it looked fine and on a sampled reading it returned
+// 584 % for a load meter.
 const LOADELM_STRIDE = 8;
-const SPMETER_STRIDE = 16;
+const SPMETER_STRIDE = LOADELM_STRIDE;
 
 // ── Tool-life function codes ──────────────────────────────────────────────────
 // Captured from the vendor library's own traffic with tools/probe-dll-opcode.py —
@@ -156,6 +168,30 @@ const FN_RDPM_ITEM  = 0xbe;    // cnc_rdpm_item  — maintenance items
 const FN_RDBLKCOUNT = 0x35;    // cnc_rdblkcount — block counter
 const FN_GETTIMER   = 0x45;    // cnc_gettimer   — CNC calendar
 const FN_PMC_RDPMCRNG = 0x8001; // pmc_rdpmcrng — PMC data window
+
+// Captured 2026-11-16 from the vendor library's own traffic with
+// tools/probe-context-opcodes.py (local TCP proxy → Fwlib64.dll → the 31i at
+// 10.192.232.189). Same technique as the tier-1/2 set above: the opcode is not in
+// Fwlib64.h, only in the request frame. All three only read.
+//
+//   cnc_rdsyssoft3   c1=1 c2=1 func=0x01b8 args=(s_id, 0, 0, read_num, 0)
+//   pmc_rdpmctitle   c1=2 c2=1 func=0x800b args=(0,0,0,0,0)
+//   cnc_rd2tlifedata c1=1 c2=1 func=0x004d args=(grp_no, use_no, 0, 0, 0)
+//
+// cnc_rdtofsinfo ran first as a control: it must show 0x000a, and it did, so the
+// capture was not lying about which bytes carry the opcode.
+const FN_RDSSYSSOFT3    = 0x01b8;  // cnc_rdsyssoft3   — system software series/version
+const FN_PMC_RDPMCTITLE = 0x800b;  // pmc_rdpmctitle   — PMC title (builder, model)
+const FN_RD2TLIFEDATA   = 0x004d;  // cnc_rd2tlifedata — a group's current tool (H/D code)
+// PMC calls use the 2/1 command pair (pmc_rdalmmsg, pmc_rdpmcrng): 1/1 is EW_PATH.
+const PMC_RDPMCTITLE_C1 = 2;
+const PMC_RDPMCTITLE_C2 = 1;
+
+// cnc_rdsyssoft3 pages: the spec's ceiling for read_num is 40, and a machine reports
+// around 20 entries, so one page is usually the whole answer. The loop still follows
+// s_id because a controller with more options can need a second.
+const SSYSSOFT_PAGE      = 40;
+const SSYSSOFT_MAX_PAGES = 8;
 
 // cnc_statinfo2 is a COMPOSITE call: the library puts three sub-requests in one frame.
 //
@@ -478,8 +514,10 @@ function decodeProgramInfo(data) {
 
 // cnc_rdzofs answers the same 8-byte value(i32) | unit(i16) | dec(i16) record the tool
 // offsets use, with no header — not the IODBZOFS C struct.
+const ZOFS_RECORD_BYTES = 8;
+
 function decodeZofsRecord(data) {
-    if (data.length < 8) return null;
+    if (data.length < ZOFS_RECORD_BYTES) return null;
     const raw  = data.readInt32BE(0);
     const unit = data.readInt16BE(4);
     const dec  = data.readInt16BE(6);
@@ -509,6 +547,15 @@ function decodePmcBytes(data, dataType) {
         else                  out.push(data.readUInt32LE(pos));
     }
     return out;
+}
+
+// A NUL-terminated (or space-padded) fixed-width ASCII field. The SDK's strings are
+// terminated by 'NULL' per the spec, but this controller pads with spaces instead, so
+// both are trimmed — neither is a legitimate part of a machine-tool name.
+function cstr(data, offset, length) {
+    if (offset >= data.length) return '';
+    const slice = data.slice(offset, Math.min(offset + length, data.length));
+    return slice.toString('latin1').replace(/\0.*$/, '').trim();
 }
 
 // ── FOCAS status codes ────────────────────────────────────────────────────────
@@ -1151,7 +1198,12 @@ class Focas {
         return this._loadReadings(st.data, LOADELM_STRIDE, count).map(Math.abs);
     }
 
-    // Two records per spindle (load meter, then motor speed); only the named one is kept.
+    // `type` selects WHICH quantity comes back, not which record: 0 answers the load
+    // meter, 1 the motor speed, and each reply holds one 8-byte record per spindle
+    // from record 0. (The two-records-per-spindle shape in the header is the C
+    // ODBSPLOAD struct; on the wire cnc_rdspmeter is asked twice instead.) See the
+    // note on SPMETER_STRIDE for the measured payload.
+    //
     // Reported as a magnitude like the servo meter: the readings are signed on the wire
     // (measured 2026-11-12 on the 31i at 10.192.233.166 — `0x56[1]` answered
     // -12, 33, -10, 0, -24), and a regenerating spindle should not read negative here
@@ -1446,6 +1498,32 @@ class Focas {
     }
 
     /**
+     * cnc_rdzofs (0x0b) with ALL_AXES — every axis of one offset in ONE round trip.
+     *
+     * Measured on the 31i: axis=-1 answers 256 bytes = 32 × 8-byte records, and the
+     * first `axes` records are byte-identical to the per-axis reads:
+     *     -299.015 / -199 / -400 / 0 / 0
+     * The tail past the controlled axis count is zero-filled, so the caller's axis
+     * count (not the payload length) decides how many records are real.
+     *
+     * This exists because the per-axis form is 1535 round trips on a 307-offset
+     * 5-axis table — measured at 21.5 s against 4 s for this form.
+     *
+     * Returns one entry per axis (index 0 = axis 1), or null when the controller
+     * refuses ALL_AXES so the caller can fall back to the per-axis path.
+     */
+    async readzofsall(number) {
+        const st = await this._reqSingle(1, 1, FN_RDZOFS, number, number, ALLAXIS);
+        // EW_ATTRIB here means this series does not take ALL_AXIS on this call —
+        // a property of the controller, not a failure. The caller falls back.
+        if (st.error !== undefined || st.len < ZOFS_RECORD_BYTES) return null;
+        const out = [];
+        for (let off = 0; off + ZOFS_RECORD_BYTES <= st.data.length; off += ZOFS_RECORD_BYTES)
+            out.push(decodeZofsRecord(st.data.slice(off, off + ZOFS_RECORD_BYTES)));
+        return out;
+    }
+
+    /**
      * cnc_rdseqnum (0x1d) — the sequence number of the block being executed.
      *
      * A program with no N numbers leaves this at the last one it saw, so it is a
@@ -1633,7 +1711,165 @@ class Focas {
             );
         return decodePmcBytes(st.data, dataType);
     }
+
+    // ── Software / PMC title / tool group data ────────────────────────────────
+    // Three read-only calls captured 2026-11-16. The wire layouts below were pinned
+    // against the controller at 10.192.232.189 and cross-checked with a stub that
+    // answers a byte-pattern (tools/probe-context-opcodes.py, stub-raw.py): every
+    // field offset was read off the reply, not guessed from the C struct.
+
+    /**
+     * cnc_rdsyssoft3 (0x01b8) — the series/version of each system software id.
+     *
+     * The reply is `read_num(i16) | all_num(i16)` then read_num records of
+     * `soft_id(i16) | soft_series[5] | soft_edition[5]` = 12 bytes, which DOES match
+     * the C struct. Verified: a 31i answered read=20 all=20, 4+20*12 = 244 bytes.
+     *
+     * Paging follows the spec — start at s_id = 0, then continue at last + 1 — because
+     * a controller with more option software answers a full page. `all_num` is the
+     * count the controller advertises; the loop also stops when a page comes back
+     * short, which is what this machine does on the first page.
+     */
+    async readsyssoft3() {
+        const out = [];
+        let sId = 0;
+        for (let page = 0; page < SSYSSOFT_MAX_PAGES; page++) {
+            // Request args are (s_id, read_num, 0, 0, 0) — read_num is the SECOND slot,
+            // not the fourth. Captured request was `args=0 40 0 0 0`; sending it in the
+            // fourth slot is answered EW_LENGTH (2), which looks like a bad length
+            // rather than a misplaced argument.
+            const st = await this._reqSingle(1, 1, FN_RDSSYSSOFT3, sId, SSYSSOFT_PAGE, 0, 0, 0);
+            if (st.error !== undefined) throw new Error(reqErr('cnc_rdsyssoft3', st));
+            if (st.len < 4) throw new Error(`cnc_rdsyssoft3: ${st.len}-byte reply, expected >= 4`);
+
+            const readNum = st.data.readUInt16BE(0);
+            const allNum  = st.data.readUInt16BE(2);
+            if (readNum === 0) break;
+
+            const body = st.len - 4;
+            if (body % SSYSSOFT_RECORD_BYTES !== 0 || body / SSYSSOFT_RECORD_BYTES < readNum)
+                throw new Error(
+                    `cnc_rdsyssoft3: ${body} bytes is not ${readNum} ` +
+                    `${SSYSSOFT_RECORD_BYTES}-byte records`
+                );
+
+            let last = sId;
+            for (let i = 0; i < readNum; i++) {
+                const p = 4 + i * SSYSSOFT_RECORD_BYTES;
+                last = st.data.readUInt16BE(p);
+                out.push({
+                    id:      last,
+                    series:  cstr(st.data, p + 2, 5),
+                    edition: cstr(st.data, p + 7, 5),
+                });
+            }
+            // A short page is the last one; so is reaching the advertised total.
+            if (readNum < SSYSSOFT_PAGE) break;
+            // `allNum` is the count of software entries the controller HAS, not the
+            // highest soft_id, so comparing it against out.length is the only correct
+            // test. (A high id such as 0x0a18 with 20 entries is normal.)
+            if (allNum > 0 && out.length >= allNum) break;
+            // Do not continue past the highest id the spec defines: a controller that
+            // answers a full page made only of ids above it would otherwise keep the
+            // loop alive until the page cap, and every extra round trip is a request
+            // this 30-minute read does not need.
+            if (last >= SSYSSOFT_MAX_ID) break;
+            if (last + 1 <= sId) break;      // controller ignored s_id — do not loop
+            sId = last + 1;
+        }
+        return out;
+    }
+
+    /**
+     * pmc_rdpmctitle (0x800b) — the PMC title: machine-tool builder, model, and the
+     * NC/PMC type string.
+     *
+     * **The wire is NOT ODBPMCTITLE.** The C struct is 380 bytes with a 48-byte
+     * builder name; this controller answers **256 bytes** with these widths:
+     *
+     *     mtb[32] machine[32] type[32] prgno[4] prgvers[2]
+     *     prgdraw[32] date[16] design[32] written[32] remarks[32]
+     *
+     * Confirmed by decoding a byte-pattern stub reply: the DLL maps wire offset 0 to
+     * struct byte 0 with a 32-byte stride, and struct bytes 32..47 of each field are
+     * left zero. Decoding with the header's 48/48/48/8/4/48/32/48/48/48 widths reads
+     * the builder name, model, and program number but shifts everything after
+     * `prgvers` by two fields — the date comes back as part of the designer name.
+     *
+     * 256 is the length this function reports; a controller whose reply is longer is
+     * still read, taking each field at these offsets.
+     */
+    async readpmctitle() {
+        const st = await this._reqSingle(PMC_RDPMCTITLE_C1, PMC_RDPMCTITLE_C2,
+                                         FN_PMC_RDPMCTITLE);
+        if (st.error !== undefined) throw new Error(reqErr('pmc_rdpmctitle', st, '', PMC_ERRORS));
+        if (st.len < PMCTITLE_MIN_BYTES)
+            throw new Error(`pmc_rdpmctitle: ${st.len}-byte reply, expected >= ${PMCTITLE_MIN_BYTES}`);
+
+        const t = {};
+        for (const [name, off, len] of PMCTITLE_FIELDS)
+            t[name] = cstr(st.data, off, len);
+        return t;
+    }
+
+    /**
+     * cnc_rd2tlifedata (0x004d) — the current tool of a tool-life group.
+     *
+     * `tld2.h_code` is the tool LENGTH compensation number: the number the machine
+     * actually applies when it calls that tool, which is what the Z geometry offset
+     * must be read from. `tool_num` is only the pot/tool number and is not the same
+     * value — see makeToolGroup's caller for why H is preferred.
+     *
+     * Measured on a 31i with tool-life management: grp_no=1 answered
+     * `datano=1 type=1 tool_num=1 h_code=0 d_code=0 tool_info=1`. A grp_no the
+     * controller rejects answers EW_NUMBER, which the caller turns into "no data"
+     * rather than a fault — most groups report nothing here.
+     */
+    async read2tlifedata(grpNo, useNo = 0) {
+        const st = await this._reqSingle(1, 1, FN_RD2TLIFEDATA, grpNo, useNo, 0, 0, 0);
+        if (st.error !== undefined) throw new Error(reqErr('cnc_rd2tlifedata', st));
+        if (st.len < IODBTD_BYTES)
+            throw new Error(`cnc_rd2tlifedata: ${st.len}-byte reply, expected ${IODBTD_BYTES}`);
+        // The wire is SIX 4-byte words — datano and type are widened to longs, not the
+        // C struct's two shorts. Measured on the 31i: grp 1 answered
+        // `00 00 00 01 | 00 00 00 01 | 00 00 00 01 | 0 0 0 0 | 0 0 0 0 | 00 00 00 01`
+        // = grp 1, use 1, tool 1, h 0, d 0, info 1. Reading the first two as shorts
+        // gives grp_no=0 use_no=1 — a plausible-looking but wrong pair.
+        //
+        // The record starts after a 4-byte prefix, which is why the tail is taken.
+        const d = st.data, p = st.len - IODBTD_BYTES;
+        return {
+            grp_no:    d.readInt32BE(p),
+            use_no:    d.readInt32BE(p + 4),
+            tool_num:  d.readInt32BE(p + 8),
+            h_code:    d.readInt32BE(p + 12),
+            d_code:    d.readInt32BE(p + 16),
+            tool_info: d.readInt32BE(p + 20),
+        };
+    }
 }
+
+// pmc_rdpmctitle's wire layout — see readpmctitle(). Field widths come from the
+// byte-pattern capture, NOT from Fwlib64.h.
+const PMCTITLE_FIELDS = [
+    ['mtb',     0, 32],
+    ['machine', 32, 32],
+    ['type',    64, 32],
+    ['prgno',   96, 4],
+    ['prgvers', 100, 2],
+    ['prgdraw', 102, 32],
+    ['date',    134, 16],
+    ['design',  150, 32],
+    ['written', 182, 32],
+    ['remarks', 214, 32],
+];
+const PMCTITLE_MIN_BYTES = 246;   // through the remarks field's start + 32
+const SSYSSOFT_RECORD_BYTES = 12;
+// The highest soft_id the spec defines (FS30i/31i/32i-A, 0i-D): the last block listed is
+// 0x0a18. A reply past it is not a software entry; the paging loop stops there instead
+// of walking to the page cap.
+const SSYSSOFT_MAX_ID = 0x0a18;
+const IODBTD_BYTES = 24;   // six widened longs, not the C struct's 20 bytes
 
 module.exports = {
     Focas, ALLAXIS, TOOL_GROUP_PAGE, ALM_TEXT_MAX, PMC_ERRORS, FOCAS_ERRORS,

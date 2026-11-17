@@ -468,13 +468,41 @@ moved deliberately.
 2500 with dec 0. The 8-byte `value(i32) + format(i16) + dec(i16)` shape `decode8()` assumes
 is confirmed, and `dec` is at +6 as the code says.
 
-### `cnc_rdsvmeter` / `cnc_rdspmeter` — signed values, `dec` at +6
+### `cnc_rdsvmeter` / `cnc_rdspmeter` — signed values, `dec` at +6, **8-byte records**
 
 `0x56[1]` → 32 records, first five `-12, 33, -10, 0, -24` at dec 0. `0x56[3]` → the same
-axes at dec 2 (`-1.47, 8.69, -2.79, 0, -2.95` A). `0x40[0,-1]` → 4 records of 16 bytes,
-first `127` at dec 0. **The readings are signed** — a regenerating axis reads negative —
-which is why `readsvmeter()` takes the magnitude and `readspmeter()` did not. Both are
-magnitudes now.
+axes at dec 2 (`-1.47, 8.69, -2.79, 0, -2.95` A). **The readings are signed** — a
+regenerating axis reads negative — which is why `readsvmeter()` takes the magnitude and
+`readspmeter()` did not. Both are magnitudes now.
+
+> **Correction, 2026-11-17.** This note used to say `0x40[0,-1]` answered "4 records of
+> 16 bytes". The record is **8 bytes**, the same as the servo meter, and the 16-byte stride
+> was a decode fault, not a measurement: it read record 0 correctly and every later record
+> out of the padding. On the single-spindle 31i at `10.192.232.189` that only surfaced as an
+> occasional implausible value (`584 %`), because `readspmeter()` bounds the read by the
+> controller's spindle count — 1 here — so record 1 was never read on that machine.
+>
+> Measured there, `0x40[0,-1]` answers a **64-byte buffer**:
+>
+> ```
+> 00 00 01 53 | 00 0a | 00 00      record 0: data 339, +4 = 0x000a, dec 0
+> 00 00 00 36 | 00 0a | 00 00      record 1: 54
+> ff ff ff f5 | 00 0a | 00 00      record 2: -11
+> 71 10 71 10 | 00 0a | 2f 08      tail: not a record
+> ```
+>
+> The constant `0x000a` at +4 repeats on every record and is **not** the `LOADELM` unit
+> enum — the same value sits at +4 on `0x56`, whose `dec` is known to be at +6. Only the
+> records up to the spindle count are real; past that the buffer holds ASCII (`G40A` appears
+> as `47 34 30 41`) and padding, which is why a payload-length-based count is wrong and the
+> controller's own spindle count is what bounds the read.
+>
+> `0x40[1,-1]` has the same shape and carries the motor speed: measured `00 00 05 b6 | 00 0a
+> | 00 00` = 1462 against `cnc_acts` reporting 1250–1251 rpm at the same moment. They are
+> different samples of the same quantity, so matching magnitude is the check, not equality.
+>
+> **Loads are not clamped to 100 %.** The same machine read 122 % and 241 % during a cut.
+> Do not treat `> 100` as a fault.
 
 ### `cnc_statinfo` — 14 bytes, and `axes` is not `max_axis`
 
@@ -888,3 +916,128 @@ a decode fault: the hour is plausible, and a wrong `type` would have produced a 
 value like `8269` (which is what the earlier one-call version did). The CNC clock is a
 machine setting; the node reports it as-is and does not correct it.
 
+
+---
+
+## Software / PMC title / group tool: opcodes captured 2026-11-16
+
+Captured from the vendor library's own traffic — `Fwlib64.dll` driven through a local TCP
+proxy at the 31i `10.192.232.189:8193`, both directions hexdumped. The capture ran
+`cnc_rdtofsinfo` **first as a control**: its opcode is already known to be `0x0a`, and the
+frame showed `func=0x000a`, so the capture could not be lying about which bytes carry the
+opcode. Every call here is read-only.
+
+| Function | Pair | Opcode | Wire arguments |
+|---|---|---|---|
+| `cnc_rdsyssoft3` | 1/1 | `0x01b8` | `(s_id, read_num, 0, 0, 0)` |
+| `pmc_rdpmctitle` | **2/1** | `0x800b` | none |
+| `cnc_rd2tlifedata` | 1/1 | `0x004d` | `(grp_no, use_no, 0, 0, 0)` |
+
+`pmc_rdpmctitle`'s **2/1** pair is the same per-function trap as `pmc_rdalmmsg` and
+`pmc_rdpmcrng`: the second command word is a path/unit selector, and `1/1` is answered
+`EW_PATH` (11).
+
+### Pinning response layouts with a byte-pattern stub
+
+One real sample is not enough to prove a layout. This machine's PMC title decoded to
+something plausible-looking but shifted, and there was no way to tell which field widths
+were wrong from the values alone. The method that settles it:
+
+1. Run `--stub`-style: a fake controller answers each function with a payload whose byte
+   *i* is `i & 0xff`.
+2. Ask the **real DLL** to decode it (`cnc_rdpmctitle`, `cnc_rdsyssoft3`, …).
+3. Dump the struct the DLL filled in. Every struct byte names the wire offset it came from,
+   so a field's width and offset are read off directly, and padding shows up as zeros.
+
+This is what proved `pmc_rdpmctitle` is **256 bytes**, not the C struct's 380, with widths
+`mtb[32] machine[32] type[32] prgno[4] prgvers[2] prgdraw[32] date[16] design[32]
+written[32] remarks[32]`. Decoding with the header's `48/48/48/8/4/48/32/48/48/48` reads the
+builder and model correctly and then shifts everything after `prgvers` by two fields — the
+date lands inside the designer name — while still looking like a plausible payload.
+
+### `cnc_rdsyssoft3` — `read_num` is the second argument
+
+The captured request was `args=0 40 0 0 0` for `cnc_rdsyssoft3(s_id=0, read_num=40)`.
+Putting `read_num` in the fourth slot (the shape every other read here uses) is answered
+`EW_LENGTH` (2), which reads like a bad length rather than a misplaced argument.
+
+Reply: `read_num(i16) | all_num(i16)` then `read_num` records of
+`soft_id(i16) | soft_series[5] | soft_edition[5]` = **12 bytes**, which does match the C
+struct. Measured on the 31i: `read=20 all=20`, 4 + 20×12 = 244 bytes, ids
+`0x0101 … 0x0a18`. Paging follows the spec (`s_id = last + 1`); the node stops on a short
+page, on reaching `all_num`, or at the highest id the spec defines, because a loop with no
+upper bound keeps a controller that always answers a full page busy.
+
+`all_num` is the **count of software entries**, not the highest `soft_id` — a machine with
+20 entries and an id as high as `0x0a18` is normal.
+
+### `cnc_rd2tlifedata` — six widened longs, not the C struct
+
+The C `IODBTD` is `short datano | short type | long tool_num | long h_code | long d_code |
+long tool_inf` = 20 bytes. The wire is **24 bytes: six 4-byte longs**, with `datano` and
+`type` widened. Measured `grp_no=1, use_no=0`:
+
+```
+00 00 00 01 | 00 00 00 01 | 00 00 00 01 | 00 00 00 00 | 00 00 00 00 | 00 00 00 01
+grp 1       | use 1       | tool 1      | h 0         | d 0         | info 1
+```
+
+Reading the first two as shorts gives `grp_no=0, use_no=1` — a plausible pair, and wrong.
+The record also starts after a 4-byte prefix, so the tail is what gets decoded.
+
+`h_code` is the tool **length** compensation number and is what the Z geometry offset must
+be looked up with; `tool_num` is only the pot number. They coincide on this machine (both
+`1` for group 1) but are different fields.
+
+A `grp_no` the controller rejects answers `EW_NUMBER` (3) — the normal reply for a group
+with no current tool, not a fault.
+
+## Tool life `geometry_z`: how the value is resolved
+
+The platform infers an actual tool change **only** from this value changing, so a group
+whose Z cannot be resolved must stay `null` — `"0"` would read as a real offset of zero and
+a null-as-zero would invent a change on every poll.
+
+Three steps, per group:
+
+1. `cnc_rd2tlifedata(group, 0)` → the group's current tool; use `h_code`, falling back to
+   `tool_num` when `h_code` is 0.
+2. `cnc_rdtofsr` → the offset table (one range read per type, shared by all groups).
+3. Take that number's column, resolved **by label** — `tool length geometry` on M series,
+   `Z geometry` on T series — not by a fixed type index, because the type numbers differ
+   per machine.
+
+Measured on the 31i at `10.192.232.189`, 23 groups: all 23 resolved, e.g. group 1 → tool 1
+→ offset 1 → `"129.965"`. Cost: ~0.9 s for the `cnc_rd2tlifedata` calls plus the shared
+offset-table read.
+
+Both reads are best effort. No tool-life option, an unreadable offset table, or a machine
+with no Z column leaves the groups' `geometry_z` at `null` and the payload otherwise intact.
+
+## Work zero offsets: `use_no` is a count, and `ALL_AXIS` batches the axes
+
+`cnc_rdzofsinfo` reports the **number** of offsets, and the spec numbers them
+`0 .. use_no-1`: `0` is the external work zero, `1..6` are G54–G59, `7..306` are
+G54.1P1–P300. Measured on the 31i: `use_no = 307`, number 306 answers, number 307 is
+`EW_NUMBER`. The node looped `1..use_no`, which dropped offset 0 and requested one number
+that does not exist. Fixed 2026-11-17.
+
+The axis argument takes `ALL_AXIS = -1`: one reply holds every axis of that offset,
+measured at 256 bytes = 32 × 8-byte records, and the first `axis_count` records are
+byte-identical to the per-axis reads. Records past the controlled axis count are zero-filled,
+so the axis count — not the payload length — decides how many are real.
+
+On a 307-offset 5-axis table that is 307 round trips instead of 1535: **21.5 s → 4.6 s**
+measured on the 31i. The per-axis path is kept as the fallback for a controller that refuses
+`ALL_AXIS`, but a *throw* from the batched read is propagated rather than caught — an
+early version caught it and silently turned a bug (a mistyped constant) into a working but
+5×-slow path.
+
+## Tool offset unit: parameter 5001 bit 0
+
+`cnc_rdtofsinfo` says nothing about units, so `Tool Offsets` also reads parameter 5001 and
+takes **bit 0**: 0 = metric (`mm`), 1 = inch. Same source and same interpretation as the
+C# collector, so the two agree. Measured `5001 = 64 (0x40)` → bit 0 clear → `mm`.
+
+Best effort: if the parameter cannot be read, `unit` is `""` and `unit_source` says why.
+A wrong unit is worse than an unknown one, so there is no `mm` default.

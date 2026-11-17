@@ -67,7 +67,7 @@ npm install node-red-contrib-fanuc-focas
 
 | Function | Description | `msg.payload` fields |
 |----------|-------------|----------------------|
-| **All Data** | Full combined snapshot | `controller`, `machine_id`, `machine_state`, `machine_state_ext`, `active_program`, `sequence_number`, `modal_commands`, `program_memory`, `maintenance`, `block_count`, `calendar`, `timers`, `part_count`, `feedrate_spindle`, `axes_data`, `tool_life`, `tool_offsets`, `active_alarms`, `alarm_status`, `pmc_alarms` |
+| **All Data** | Full combined snapshot | `controller`, `machine_id`, `machine_state`, `machine_state_ext`, `active_program`, `sequence_number`, `modal_commands`, `program_memory`, `maintenance`, `block_count`, `calendar`, `system_software`, `pmc_title`, `timers`, `part_count`, `feedrate_spindle`, `axes_data`, `tool_life`, `tool_offsets`, `active_alarms`, `alarm_status`, `pmc_alarms`, `errors` |
 | **Status Info** | Machine run state | `mode`, `run_state`, `motion`, `mstb`, `emergency`, `alarm`, `edit` |
 | **System Info** | Controller identity | `cnc_type`, `mt_type`, `series`, `version`, `axes`, `max_axes` |
 
@@ -91,6 +91,8 @@ npm install node-red-contrib-fanuc-focas
 | **Program Memory** | Program count and memory use | `registered_programs`, `available_programs`, `used_memory`, `unused_memory`, `used_percent` |
 | **Sequence Number** | The N number being executed | `sequence_number` |
 | **Block Counter** | The CNC's block counter | `block_count` |
+| **System Software** | Series/version of each system software id | `software[]` of `{ id, series, edition }`, `count` |
+| **PMC Title** | Machine-tool builder, model, NC/PMC type | `mtb`, `machine`, `type`, `prgno`, `prgvers`, `prgdraw`, `date`, `design`, `written`, `remarks` |
 | **Modal / Commanded F,S,T** | What is in effect, or what this block asks for | `block`, `commands` |
 | **Work Zero Offsets** | The work-zero offset table (read-only) | `use_no`, `axis_count`, `offsets[]` |
 | **Maintenance Items** | The CNC's maintenance items 1–10 | `items[]` |
@@ -149,6 +151,20 @@ read back as arrays alongside the names they belong to:
 `servo_load_percent` is an **array, one entry per servo axis**, in the same order as
 `servo_load_axes`. For the spindle the scalar `spindle_load_percent` is the first spindle,
 so a single-spindle flow needs no change, while `spindle_load_percents` carries all of them.
+
+> **Loads can exceed 100 %.** The load meter is not clamped: a heavy cut on this 31i read
+> `241`, and `122` is ordinary. Do not use `load > 100` as a fault test.
+>
+> Both meters decode **one 8-byte record per axis / spindle** (`data` at +0, `unit` at +4,
+> `dec` at +6 — the field at +4 reads `10` on every record and is not the `LOADELM` unit
+> enum). `cnc_rdspmeter` was decoded with a 16-byte stride, which read record 0 correctly
+> and every later record out of the padding; on a single-spindle machine that only showed up
+> as an occasional implausible value (`584 %`). Fixed 2026-11-17 against the 31i at
+> `10.192.232.189` — see `docs/notes.md`.
+>
+> `cnc_rdspmeter`'s 64-byte reply carries the first record as the real value and the rest
+> as padding (the spindle label appears as ASCII, e.g. `G40A`), so the controller's spindle
+> count — not the payload length — bounds the read.
 
 Selecting **Servo load current** reads the same axes in Ampere:
 
@@ -279,13 +295,35 @@ plus the group the machine is currently working through.
       "count_type": 0,
       "unit": "count",
       "in_use": false,
-      "life_rest_raw": 0
+      "life_rest_raw": 0,
+      "geometry_z": "129.965",
+      "geometry_z_offset": 1
     }
   ],
   "most_used_group": 1,
   "timestamp": "2026-09-28T07:35:23.213Z"
 }
 ```
+
+> `geometry_z` is the **current tool's Z geometry compensation for that group**, and it is
+> the only signal a tool change can be inferred from — a change of this value, not of the
+> counter, means the machine actually swapped. It is resolved in three steps: read the
+> group's current tool with `cnc_rd2tlifedata` (`h_code`, falling back to `tool_num`), look
+> that number up in the tool offset table (`cnc_rdtofsr`), and take the column labelled
+> `tool length geometry` (M series) or `Z geometry` (T series) — by **label**, because the
+> type number differs per machine. `geometry_z_offset` records which offset number it came
+> from, for troubleshooting.
+>
+> **`geometry_z: null` means "not read this round", not "zero".** That happens when the
+> group has no current tool (`EW_NUMBER`), the offset number is not in the table, or the
+> machine has no Z geometry column. A consumer must keep the previous value in that case;
+> treating it as `"0"` would invent a tool change on the next poll. This is the same rule
+> the platform's `ToolLifeGroupDto.GeometryZ` documents.
+>
+> Both reads behind it are **best effort and read-only**: without a tool-life option, or with
+> an unreadable offset table, the groups simply keep `geometry_z: null`. They cost one
+> `cnc_rd2tlifedata` per group plus one shared `cnc_rdtofsr` per type, measured at ~0.9 s for
+> 23 groups on the 31i at `10.192.232.189`.
 
 > `count_type` is **per group** — `0` counts parts, `1` counts minutes — so each group
 > carries its own `unit`. `remaining` prefers the CNC's own rest counter when it reports
@@ -324,6 +362,8 @@ every offset's value per type.
   "ofs_type": 0,
   "memory": "memory A",
   "use_no": 99,
+  "unit": "mm",
+  "unit_source": "parameter 5001 bit 0",
   "types": [
     { "type": 0, "label": "cutter radius wear" },
     { "type": 1, "label": "cutter radius geometry" },
@@ -351,6 +391,12 @@ every offset's value per type.
 > `raw` and `dec` are carried alongside `value` so the unscaled integer is available when
 > the decimal position matters. `unit` is on the wire but read 10 on every record measured,
 > which is not the `LOADELM` unit enum, so it is not interpreted.
+>
+> **`unit` / `unit_source` are new.** `unit` is `"mm"` or `"inch"`, read from parameter
+> 5001 bit 0 (input unit: 0 = metric, 1 = inch) — the same source the C# collector uses, so
+> the two agree. Without it a raw `129965` could not be shown as a length. When the
+> parameter cannot be read, `unit` is `""` and `unit_source` says why: an unknown unit is
+> better than a wrong one, so the node never defaults to `mm`.
 >
 > The type numbers follow the spec's per-series enum, and the **label comes from the
 > controller's `mt_type`**: an M series has cutter radius / tool length, a T series has
@@ -441,6 +487,77 @@ position.
 `block_count` needs the **program restarting** option; without it the controller answers
 `EW_NOOPT` and the field is `null`.
 
+### System Software
+
+```json
+{
+  "software": [
+    { "id": 257,  "series": "G40A", "edition": "60.0" },
+    { "id": 337,  "series": "60W4", "edition": "0023" },
+    { "id": 513,  "series": "40A5", "edition": "34.0" },
+    { "id": 529,  "series": "1967", "edition": "8B"   },
+    { "id": 1281, "series": "9DB0", "edition": "0024" }
+  ],
+  "count": 20
+}
+```
+
+Read with `cnc_rdsyssoft3`: one entry per software id the controller reports — CNC basic and
+option software, PMC system and ladder, servo, spindle, graphic. `id` is the spec's
+`soft_id` (`0x0101` = CNC basic software, `0x0201` = PMC system software 1, …); `series`
+and `edition` are the 5-character ASCII fields.
+
+> **The reply is paged.** `cnc_rdsyssoft3` starts at `s_id` and returns up to 40 entries,
+> and a controller with more options needs another call at `last_id + 1`. The node follows
+> that, stopping on a short page, on reaching the advertised `all_num`, or at the highest
+> `soft_id` the spec defines (`0x0a18`). A paging loop with no upper bound would keep
+> asking a controller that always answers a full page.
+>
+> The request arguments are `(s_id, read_num, 0, 0, 0)` — **`read_num` is the second slot**,
+> not the fourth. In the fourth slot the controller answers `EW_LENGTH (2)`, which looks like
+> a bad length rather than a misplaced argument.
+>
+> Empty slots are filtered out: a controller can answer an all-blank record (measured: id
+> `0x0251`), which is "no software here", not "software with an empty version".
+>
+> 0i-D/F and 30i only; older series answer `EW_FUNC` and the field is `null`.
+
+### PMC Title
+
+```json
+{
+  "mtb": "DMG MORI CO., LTD.",
+  "machine": "NH DMU SERIES",
+  "type": "F31iB PMC",
+  "prgno": "1967",
+  "prgvers": "8B",
+  "prgdraw": "6L8119678B",
+  "date": "2024.02.26",
+  "design": "E.TSUTAMURA/K.FUKUNAGA",
+  "written": "MASTER:5470373",
+  "remarks": "6L8119678B(BASE:I81884B89)"
+}
+```
+
+Read with `pmc_rdpmctitle` — who built the machine and what model it is, which `cnc_sysinfo`
+cannot say (it reports what the *CNC* is, shared by every machine of that controller model).
+
+> **The wire is NOT `ODBPMCTITLE`.** The C struct is 380 bytes with 48-byte name fields; this
+> function answers **256 bytes** with these widths:
+>
+>     mtb[32] machine[32] type[32] prgno[4] prgvers[2]
+>     prgdraw[32] date[16] design[32] written[32] remarks[32]
+>
+> Decoding with the header's widths reads the builder and model correctly and then shifts
+> everything after `prgvers` by two fields — the date comes back inside the designer name.
+> Pinned by answering a byte-pattern stub and reading the struct back, so every offset names
+> its source byte (see `docs/notes.md`).
+>
+> The command pair is **2/1**, like the other PMC calls: 1/1 is answered `EW_PATH`.
+>
+> 0i-D/F, 30i and PMi-A only. Other failures (no PMC, ladder broken, title being edited) are
+> `EW_NOPMC` / `EW_DATA` / `EW_REJECT` and the field is `null` with the reason in `errors`.
+
 ### Modal / Commanded F,S,T
 
 ```json
@@ -469,6 +586,10 @@ for. Only records the controller marks as present are included, so **a missing k
   "use_no": 307,
   "axis_count": 5,
   "offsets": [
+    { "number": 0, "values": {
+        "1": { "value": 0,        "raw": 0,       "dec": 3, "unit": 10 },
+        "2": { "value": 0,        "raw": 0,       "dec": 3, "unit": 10 }
+    } },
     { "number": 1, "values": {
         "1": { "value": -299.015, "raw": -299015, "dec": 3, "unit": 10 },
         "2": { "value": -199,     "raw": -199000, "dec": 3, "unit": 10 }
@@ -480,9 +601,21 @@ for. Only records the controller marks as present are included, so **a missing k
 Read with `cnc_rdzofs`. **Read-only** — the node has no write path for offsets. An axis
 the table does not have is `null`, not zero.
 
+> **`use_no` is a COUNT, and the numbers run `0 .. use_no − 1`.** Per the spec, `0` is the
+> external work zero, `1..6` are G54–G59, and `7..306` are G54.1P1–P300; the 31i at
+> `10.192.232.189` reports `use_no = 307` and answers numbers 0–306 (307 answers
+> `EW_NUMBER`). The node used to loop `1..use_no`, which dropped the external offset and
+> requested one number too many. Fixed 2026-11-17.
+>
 > The wire arguments are `(number, number, axis)`: the second slot **repeats** the offset
 > number. Sending the C order `(number, axis, length)` is answered `EW_ATTRIB`, which is
 > what made this look unimplementable until the capture showed the repeat.
+>
+> **Axis reads are batched.** `axis = -1` (`ALL_AXIS`) answers every axis of one offset in
+> a single reply — measured 256 bytes = 32 × 8-byte records, the first `axis_count` of them
+> byte-identical to the per-axis reads. The node uses it and falls back to one call per axis
+> only if a controller refuses it. On a 307-offset 5-axis table that is 307 round trips
+> instead of 1535: **21.5 s → 4.6 s** on the 31i at `10.192.232.189`.
 
 ### Maintenance Items
 
@@ -546,6 +679,8 @@ mean *not on this machine*:
 | Function | Available on |
 |---|---|
 | Machine ID, Status Info (extended) | 0i-D/F, 30i |
+| System Software | 0i-D/F, 30i |
+| PMC Title | 0i-D/F, 30i, PMi-A |
 | Maintenance Items | 16i-B and later |
 | Modal / Commanded F,S,T | 15i, 0i-D/F, 30i (not 16i/18i/21i) |
 | Everything else here | 15i and later, but HSSB-only on the non-i series |
@@ -564,16 +699,29 @@ instead of blanking the whole snapshot:
 {
   "machine_state": { "mode": "MEMory", "run_state": "STaRt", "alarm": null, "...": "..." },
   "active_alarms": null,
+  "errors": {
+    "active_alarms": { "code": 6, "name": "EW_NOOPT",
+                       "error": "cnc_rdalmmsg: CNC returned EW_NOOPT (6)" }
+  },
   "timestamp": "2026-05-28T07:35:23.213Z"
 }
 ```
 
-The payload carries **no error channel** — it is pure data, so it can be mapped straight onto
-OPC UA, MQTT or a database without filtering out a diagnostic key. The rules:
+Every payload also carries an **`errors` object**, keyed by the snapshot field that failed.
+It is `{}` when everything was read, so a consumer can test `Object.keys(errors).length`
+without special-casing absence. Each entry is:
 
-- A field that could not be read is **`null`**. The reason is written to the **Node-RED log**
-  as a warning (`all: active_alarms could not be read — cnc_rdalmmsg: CNC returned EW_NOOPT (6)`),
-  so it is still recoverable from the log without polluting the payload.
+| Key | Meaning |
+|---|---|
+| `code` | The CNC's status word (`6` = `EW_NOOPT`, `8` = `EW_HANDLE`, …). **Absent** when the failure was not a CNC status — a malformed reply or a socket fault has no code, and that must not be read as `0`. |
+| `name` | The `EW_*` name for that code, for logs and UI. |
+| `error` | The full message the reader raised, including the function name. |
+
+The rules are otherwise unchanged:
+
+- A field that could not be read is **`null`**, and the same reason still goes to the
+  **Node-RED log** as a warning (`all: active_alarms could not be read — …`), so a flow that
+  never looks at `errors` behaves exactly as before.
 - `null` means **not read**; `[]` means **read cleanly, found nothing**; a number means the
   controller reported that number. The three are deliberately distinguishable.
 - `axes_data` and `tool_life` are each **one field**: every sub-read they make is part of the
@@ -588,6 +736,11 @@ OPC UA, MQTT or a database without filtering out a diagnostic key. The rules:
   not blank the NC messages and vice versa.
 - Only the other **Functions** (single-value polls) raise. If you want a failure to be visible
   as a node error rather than a degraded payload, poll `Alarm Messages` on its own.
+
+> **`errors` is additive.** It was added after the fields above and does not change any of
+> them; a consumer written against the earlier shape keeps working. It exists because a
+> remote MQTT consumer cannot read the Node-RED log, and `EW_NOOPT` ("option not fitted")
+> and `EW_HANDLE` ("session lost") need completely different handling.
 
 ---
 
@@ -664,6 +817,8 @@ OPC UA, MQTT or a database without filtering out a diagnostic key. The rules:
     "ofs_type": 0,
     "memory": "memory A",
     "use_no": 99,
+    "unit": "mm",
+    "unit_source": "parameter 5001 bit 0",
     "types": [
       { "type": 0, "label": "cutter radius wear" },
       { "type": 1, "label": "cutter radius geometry" },
@@ -681,6 +836,19 @@ OPC UA, MQTT or a database without filtering out a diagnostic key. The rules:
   "active_alarms": [],
   "alarm_status": { "status": 0, "bits": [] },
   "pmc_alarms": [],
+  "system_software": {
+    "software": [
+      { "id": 257,  "series": "G40A", "edition": "60.0" },
+      { "id": 513,  "series": "40A5", "edition": "34.0" }
+    ],
+    "count": 20
+  },
+  "pmc_title": {
+    "mtb": "DMG MORI CO., LTD.",
+    "machine": "NH DMU SERIES",
+    "type": "F31iB PMC"
+  },
+  "errors": {},
   "timestamp": "2026-05-28T07:35:23.213Z"
 }
 ```
@@ -787,6 +955,11 @@ No additional npm dependencies — uses only Node.js built-ins (`net`, `Buffer`)
 - FOCAS errors are surfaced, not swallowed: a request that the CNC rejects raises (e.g. `cnc_rdalmmsg: CNC returned EW_ATTRIB (4)`). An empty array from `readalarmcode()` therefore means *no alarms*, nothing else.
 - Measured limits of the controllers this has been run against, and the changes deliberately put off for now, are kept in [`docs/notes.md`](docs/notes.md).
 - **The tier-1/2 reads were captured the same way.** `python tools/probe-dll-opcode.py --stub --tier12` puts the vendor library's requests on the wire with no controller attached, which is how `cnc_rdcncid` = `0x0e8`, `cnc_rdcommand` = `0x97`, `cnc_gettimer` = `0x45` and `pmc_rdpmcrng` = `0x8001` (pair **2/1**) were read off. The response layouts were then pinned against the 31i at `10.192.232.189` with `tools/probe-tier12-layout.js`, `tools/probe-tier12-verify.js` and `tools/probe-pmc-byteorder.js`. `tools/verify-tier12-offline.js` guards every decoder with those captured bytes and needs no hardware; `tools/verify-node-tier12.js` checks the same reads end to end against a real controller.
+- **The context, PMC-title and group-tool reads were captured on 2026-11-16** with a local proxy driving `Fwlib64.dll` against the 31i at `10.192.232.189`, `cnc_rdtofsinfo` (`0x0a`) run first as a control so a wrong capture could not masquerade as a result:
+  `cnc_rdsyssoft3` = `0x01b8` (pair 1/1, args `(s_id, read_num, …)`),
+  `pmc_rdpmctitle` = `0x800b` (pair **2/1**),
+  `cnc_rd2tlifedata` = `0x004d` (pair 1/1).
+  Each response layout was then pinned with a byte-pattern stub — the stub answers wire offset *i* with `i & 0xff` and the DLL's decoded struct is read back, so every field offset names its source byte instead of being inferred from one real sample. That is what showed `pmc_rdpmctitle` to be 256 bytes with 32-byte name fields (not the 380-byte C struct), and `cnc_rd2tlifedata` to be six widened longs rather than the C struct's two shorts plus four longs. Measurements are in [`docs/notes.md`](docs/notes.md).
 - **Two reads were deliberately left out.** `cnc_rdexecprog` (`0x20`) has its opcode captured but its spec page says the execution pointer moves to the next block under single-block operation, and that has not been disproved on a machine that could be watched — so it is not implemented. `cnc_rdopmsg3` (`0xd0`) answered the `cnc_sysinfo` block on every call regardless of its arguments, which is the signature of a wrong opcode, so it has no decoder either. Both are written up in [`docs/notes.md`](docs/notes.md).
 
 ---

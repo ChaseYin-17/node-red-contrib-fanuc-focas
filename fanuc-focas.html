@@ -209,6 +209,8 @@
             <option value="program_memory">Program Memory</option>
             <option value="sequence_number">Sequence Number</option>
             <option value="block_count">Block Counter</option>
+            <option value="system_software">System Software (series/version)</option>
+            <option value="pmc_title">PMC Title (machine builder/model)</option>
             </optgroup>
             <optgroup label="Commands &amp; messages">
             <option value="command">Modal / Commanded F,S,T</option>
@@ -275,14 +277,20 @@
         <dt>Program Number</dt><dd>Running and main program numbers with comments</dd>
         <dt>Part Count</dt><dd>Required and lifetime total parts</dd>
         <dt>Tool Life</dt><dd>Per tool group: tool count, life set, counter used, remaining
-            and usage percent, plus the in-use / next / selected group. Needs the CNC's
+            and usage percent, plus the in-use / next / selected group. Each group also
+            carries <code>geometry_z</code> — the current tool's Z geometry compensation,
+            resolved through <code>cnc_rd2tlifedata</code> and the offset table — which is
+            the only signal a tool change can be inferred from. <code>null</code> means
+            "not read this round", never zero: keep the previous value. Needs the CNC's
             <em>tool life management</em> option — without it the node reports the
             controller's <code>EW_NOOPT</code>.</dd>
         <dt>Tool Offsets</dt><dd>The tool compensation table: how many offsets the machine
-            has (<code>use_no</code>), the memory type, and every offset's value per type
-            (cutter radius / tool length, wear / geometry). <strong>Read-only</strong> —
-            the node has no write path for offsets. Needs the CNC's tool compensation
-            option; without it the controller answers <code>EW_NOOPT</code>.</dd>
+            has (<code>use_no</code>), the memory type, the <code>unit</code>
+            (<code>mm</code>/<code>inch</code>, from parameter 5001 bit 0 — empty when that
+            cannot be read) and every offset's value per type (cutter radius / tool length,
+            wear / geometry). <strong>Read-only</strong> — the node has no write path for
+            offsets. Needs the CNC's tool compensation option; without it the controller
+            answers <code>EW_NOOPT</code>.</dd>
         <dt>Alarm Messages</dt><dd>Active alarms with type, code, axis, text. Message text is
             capped at 32 characters by <code>cnc_rdalmmsg</code> on every series.</dd>
         <dt>Alarm Status</dt><dd>The alarm <em>status word</em> (<code>status</code>) plus the
@@ -321,6 +329,15 @@
         <dt>Block Counter</dt><dd>The CNC's block counter. Needs the <em>program
             restarting</em> option; without it the controller answers
             <code>EW_NOOPT</code>.</dd>
+        <dt>System Software</dt><dd><code>cnc_rdsyssoft3</code>: one entry per software id —
+            CNC basic and option software, PMC system and ladder, servo, spindle, graphic —
+            each with <code>id</code>, <code>series</code> and <code>edition</code>.
+            <strong>0i-D/F and 30i only.</strong></dd>
+        <dt>PMC Title</dt><dd><code>pmc_rdpmctitle</code>: the machine-tool
+            <code>mtb</code> (builder), <code>machine</code> (model) and NC/PMC
+            <code>type</code>, plus program number, version and date. This is what
+            <em>System Info</em> cannot say — it reports the CNC model, shared by every
+            machine of that controller type. <strong>0i-D/F, 30i and PMi-A only.</strong></dd>
     </dl>
 
     <h3>Commands &amp; messages</h3>
@@ -337,10 +354,14 @@
 
     <h3>Offsets &amp; maintenance</h3>
     <dl class="message-properties">
-        <dt>Work Zero Offsets</dt><dd><code>use_no</code> and one entry per offset number,
-            each with a value per axis (<code>value</code>, <code>raw</code>,
-            <code>dec</code>, <code>unit</code>). <strong>Read-only</strong> — the node has
-            no write path for offsets. An axis the table does not have is null, not zero.</dd>
+        <dt>Work Zero Offsets</dt><dd><code>use_no</code> (a <em>count</em> — the offsets
+            are numbered <code>0 … use_no-1</code>: 0 is the external work zero, 1–6 are
+            G54–G59, 7+ are G54.1Pn) and one entry per offset number, each with a value per
+            axis (<code>value</code>, <code>raw</code>, <code>dec</code>,
+            <code>unit</code>). Read all axes of one offset in a single call with
+            <code>ALL_AXIS</code>, so a 307-offset table costs 307 round trips, not 1535.
+            <strong>Read-only</strong> — the node has no write path for offsets. An axis the
+            table does not have is null, not zero.</dd>
         <dt>Maintenance Items</dt><dd>The CNC's maintenance items 1–10: <code>name</code>,
             <code>type</code>, <code>total</code>, <code>remain</code>, <code>stat</code> and
             <code>remain_percent</code> (null when <code>total</code> is zero). The unit
@@ -370,20 +391,28 @@ K0.0            one bit of K0</pre>
     <table>
       <tr><th>Function</th><th>Available on</th></tr>
       <tr><td>Machine ID, Status Info (extended)</td><td>0i-D/F, 30i</td></tr>
+      <tr><td>System Software</td><td>0i-D/F, 30i</td></tr>
+      <tr><td>PMC Title</td><td>0i-D/F, 30i, PMi-A</td></tr>
       <tr><td>Maintenance Items</td><td>16i-B and later</td></tr>
       <tr><td>Modal / Commanded F,S,T</td><td>15i, 0i-D/F, 30i (not 16i/18i/21i)</td></tr>
       <tr><td>Everything else here</td><td>15i and later, but HSSB-only on the non-i series</td></tr>
     </table>
     <p>A function the series does not have answers <code>EW_FUNC</code> or
-       <code>EW_NODLL</code>. In <em>All Data</em> that becomes a <code>null</code> field and
-       the reason is written to the Node-RED log as a warning, so it never blanks the rest of
-       the snapshot — but on an older machine it costs a round trip per poll. Use the
-       individual functions for a mixed fleet.</p>
+       <code>EW_NODLL</code>. In <em>All Data</em> that becomes a <code>null</code> field,
+       its reason is written to the Node-RED log as a warning <em>and</em> recorded under
+       <code>errors</code>, so it never blanks the rest of the snapshot — but on an older
+       machine it costs a round trip per poll. Use the individual functions for a mixed
+       fleet.</p>
 
     <h3>Failures</h3>
-    <p>The payload carries <strong>no error channel</strong> — it is pure data, so it can be
-       mapped straight onto OPC UA, MQTT or a database. A field that could not be read is
-       <code>null</code>, and the reason appears in the Node-RED log as a warning.</p>
+    <p>A field that could not be read is <code>null</code>, the reason appears in the Node-RED
+       log as a warning, and the same reason is recorded in the payload's
+       <code>errors</code> object under that field's name:
+       <code>{ "code": 6, "name": "EW_NOOPT", "error": "…" }</code>. It is <code>{}</code>
+       when everything was read. <code>code</code> is the CNC's status word and is
+       <strong>absent</strong> when the failure was not a CNC status (a malformed reply, a
+       socket fault) — never <code>0</code>, which would mean the controller answered fine.
+       Ignoring <code>errors</code> is safe: it is additive and changes no field.</p>
     <p><code>null</code> means <em>not read</em>; <code>[]</code> means <em>read cleanly, found
        nothing</em>; a number means the controller reported that number. The three are
        deliberately distinguishable.</p>

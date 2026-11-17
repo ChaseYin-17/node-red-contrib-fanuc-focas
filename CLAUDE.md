@@ -29,6 +29,12 @@ does the same for the identity/context reads (`cnc_rdcncid`, `cnc_rdzofs`, `cnc_
 `cnc_rdcommand`, `cnc_rdproginfo`, `cnc_rdpm_item`, `cnc_rdblkcount`, `cnc_gettimer`,
 `cnc_statinfo2`, `pmc_rdpmcrng`). Run both on any change to a decoder.
 
+The software/title/group-tool readers (`readsyssoft3`, `readpmctitle`, `read2tlifedata`) and
+the batched `readzofsall` have **no offline verifier yet** — their layouts were pinned with
+`tools/probe-layout-stub.py` and checked against the 31i, but nothing guards them without
+hardware. Adding them to `verify-decoders-offline.js` with the captured bytes is the obvious
+next step, and the fixture bytes are quoted in `docs/notes.md`.
+
 End-to-end checks against a real controller (first arg is the IP, defaults documented in each
 script's header):
 
@@ -60,6 +66,9 @@ python tools/probe-dll-opcode.py --stub       # the same request bytes, no contr
 python tools/probe-dll-opcode.py --stub --tier12  # ... plus the identity/context/PMC set
 python tools/probe-dll-param.py <ip> 8193     # argument order for param/macro/progdir/names
 python tools/probe-dll-tofs.py <ip> 8193      # argument order for the tool-offset reads
+python tools/probe-context-opcodes.py <ip>    # syssoft / pmctitle / rd2tlifedata opcodes
+python tools/probe-layout-stub.py --target pmctitle   # pin a field layout, no controller
+python tools/probe-layout-stub.py --target spmeter    # ... same for a load-meter stride
 ```
 
 Every `probe-*` here is **read-only**: no write, reset, clear or mode change. Keep it that way —
@@ -75,7 +84,8 @@ library's own traffic, captured by driving `Fwlib64.dll` through a local TCP pro
 The opcode is not the whole request: the `c1`/`c2` pair in front of it is per-function too,
 and mistaking it for a constant costs just as much. `pmc_rdalmmsg` is the one call here that
 is not `1`/`1`, and reading its pair off the hexdump backwards produced `EW_PATH` (11) on
-every poll — see `PMC_RDALMMSG_C1`/`C2` in `focas.js`. `--stub` prints each request as
+every poll — see `PMC_RDALMMSG_C1`/`C2` in `focas.js`. `pmc_rdpmctitle` is the second, also
+`2`/`1` for the same reason. `--stub` prints each request as
 `c1=2 c2=1 func=0x8010 args=1 10 0 0 0`, which is the form to compare against, not hex.
 
 Guessing one is not a harmless mistake — it silently reads some *other* function's data, or
@@ -87,6 +97,15 @@ constant, and record the measurement in `docs/notes.md`.
 The wire layout is usually **not** the C struct either. The wire widens `short` fields to
 4-byte longs and drops "not used" padding fields (see `ODBALMMSG`/`ODBALM` in `focas.js`).
 Decode from captured traffic, not from `Fwlib64.h`.
+
+**One real sample cannot pin a layout.** A shifted decode still looks plausible — this is how
+`pmc_rdpmctitle` decoded "correctly" with the header's 48-byte fields while every field after
+`prgvers` was actually two fields off. The method that settles it is a **byte-pattern stub**:
+answer wire offset *i* with `i & 0xff`, let the real DLL decode it, then dump the struct it
+filled — every field's width and offset is then read off directly. That is what showed
+`pmc_rdpmctitle` to be 256 bytes (not 380), `cnc_rd2tlifedata` to be six widened longs (not
+two shorts + four longs), and `cnc_rdspmeter`'s record to be 8 bytes (not 16). Reach for it
+before trusting any new decoder.
 
 ## Layout
 
@@ -134,15 +153,24 @@ Convenient coincidence, verified in the spec: `cnc_rdalmmsg`'s `type` index and
 ## Payload contract
 
 `All Data` reads every field through a `read(key, fn)` helper so one failure degrades **only
-that field**: the field becomes `null` and the reason goes to the Node-RED log through the
-`log(key, err)` callback the node passes into `collect(...)`. The single-value Functions raise
+that field**: the field becomes `null`, the reason goes to the Node-RED log through the
+`log(key, err)` callback the node passes into `collect(...)`, **and** the same reason is
+added to the payload's `errors` object under that key. The single-value Functions raise
 instead.
 
-**The payload carries no error channel.** It is pure data, so a consumer can map it straight
-onto OPC UA / MQTT / a database without filtering out a diagnostic key. `null` means "not
-read", `[]` means "read cleanly, found nothing", and a number means the controller reported
-that number — the three are deliberately distinguishable, and that distinction is the whole
-reason the log callback exists.
+**`errors` is additive** — added after the fields themselves, changing none of them, so a
+consumer that ignores it behaves exactly as before. It exists because a remote MQTT consumer
+cannot read the Node-RED log, and `EW_NOOPT` ("option not fitted") and `EW_HANDLE` ("session
+lost") need different handling. Each entry is `{ code, name, error }`, and **`code` is absent
+when the failure was not a CNC status** (a malformed reply, a socket fault) — never `0`,
+which would mean "the controller answered fine". `null` still means "not read", `[]` still
+means "read cleanly, found nothing", and a number still means the controller reported that
+number, so the three original cases stay distinguishable.
+
+`describeReadError()` parses the `EW_*` name and code out of the message `reqErr()` builds
+(`"cnc_rdalmmsg: CNC returned EW_NOOPT (6)"`) rather than carrying a code on the exception —
+readers throw plain `Error`s and that is the one place every failed `All Data` field passes
+through. If a reader ever starts throwing a typed error, prefer its code over the regex.
 
 Adding a field to `All Data` is not a local change: the offline verify scripts stub the `Focas`
 prototype by hand, and `tools/verify-node-toollife-offline.js` asserts that a clean `All Data`
@@ -156,10 +184,11 @@ Any change to a payload shape means updating `README.md`, `fanuc-focas.html`'s h
 
 `fanuc-focas.js` throws at load time if `focas.js` is missing something it calls (currently
 `TOOL_GROUP_PAGE`, `readalarmstatus2`, `readpmcalarm`, `readtofsinfo`, `readtofs`,
-`tofsTypeName`, plus the identity/context set `readcncid`, `readzofsinfo`, `readzofs`,
+`tofsTypeName`, the identity/context set `readcncid`, `readzofsinfo`, `readzofs`,
 `readseqnum`, `readcommand`, `readproginfo`, `readpm_item`, `readblkcount`, `gettimer`,
-`statinfo2`, `readpmc`, and the `PMC_AREAS`/`PMC_BYTE` exports) — the two files must be
-updated together.
+`statinfo2`, `readpmc`, the software/title/group-tool set `readsyssoft3`, `readpmctitle`,
+`read2tlifedata`, `readzofsall`, and the `PMC_AREAS`/`PMC_BYTE` exports) — the two files
+must be updated together.
 
 **Two reads are deliberately absent and must stay that way without new evidence.**
 `cnc_rdexecprog` (`0x20`) has its opcode captured, but its spec page says the execution
