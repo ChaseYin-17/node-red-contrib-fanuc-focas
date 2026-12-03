@@ -1,4 +1,4 @@
-<!-- ── FANUC Config Node ─────────────────────────────────────────────────── -->
+<!-- ── FANUC 配置节点 ─────────────────────────────────────────────────── -->
 <script type="text/javascript">
     RED.nodes.registerType('fanuc-config', {
         category: 'config',
@@ -37,10 +37,10 @@
 </script>
 
 
-<!-- ── FANUC Poll Node ───────────────────────────────────────────────────── -->
+<!-- ── FANUC 轮询节点 ───────────────────────────────────────────────────── -->
 <script type="text/javascript">
 
-    // Axes Data sub-types (mirrors the screenshot)
+    // Axes Data 的子类型（与界面截图一致）
     const FANUC_AXIS_TYPES = [
         { group: 'Position', options: [
             { v: 'abs_pos',    l: 'Absolute position' },
@@ -61,7 +61,7 @@
         ]},
     ];
 
-    // Functions that need no extra config
+    // 不需要额外配置的功能
     const FANUC_SIMPLE_FNS = new Set([
         'status_info','system_info','timers','program_number',
         'part_count','tool_life','tool_offsets','alarm_messages','alarm_status',
@@ -117,7 +117,7 @@
         oneditprepare: function() {
             const node = this;
 
-            // Build axes sub-type select with optgroups
+            // 用 optgroup 建 Axes 子类型下拉框
             const $axisType = $('#node-input-subtype');
             $axisType.empty();
             FANUC_AXIS_TYPES.forEach(group => {
@@ -134,7 +134,7 @@
                 $('#fanuc-row-cmdblock').toggle(fn === 'command');
                 $('#fanuc-row-params').toggle(
                     fn === 'parameters' || fn === 'macro' || fn === 'pmc_read');
-                // Update params label
+                // 更新参数标签
                 if (fn === 'macro') {
                     $('#fanuc-params-label').text('Macro variables');
                     $('#fanuc-params-hint').text('Comma-separated macro numbers e.g. 3901,3902');
@@ -153,7 +153,7 @@
 
             $('#node-input-fn').on('change', updateVisibility);
 
-            // Restore saved values
+            // 恢复已保存的值
             $('#node-input-fn').val(node.fn || 'all');
             $axisType.val(node.subtype || 'feedrate');
             $('#node-input-cmdblock').val(node.cmdblock || 'modal');
@@ -163,8 +163,8 @@
         },
 
         oneditsave: function() {
-            // `command` reuses the subtype slot for its block selector, so the two
-            // never collide: subtype is only read when fn=axes_data.
+            // `command` 复用 subtype 槽来放它的 block 选择器，所以两者永远不会
+            // 冲突：只有 fn=axes_data 时才会读 subtype。
             if ($('#node-input-fn').val() === 'command') {
                 this.subtype = $('#node-input-cmdblock').val();
             }
@@ -225,13 +225,13 @@
         </select>
     </div>
 
-    <!-- Axes sub-type — shown only when fn=axes_data -->
+    <!-- Axes 子类型 —— 仅当 fn=axes_data 时显示 -->
     <div class="form-row" id="fanuc-row-subtype" style="display:none">
         <label for="node-input-subtype"><i class="fa fa-list"></i> Type</label>
         <select id="node-input-subtype" style="width:70%"></select>
     </div>
 
-    <!-- Command block — shown only when fn=command -->
+    <!-- Command 段 —— 仅当 fn=command 时显示 -->
     <div class="form-row" id="fanuc-row-cmdblock" style="display:none">
         <label for="node-input-cmdblock"><i class="fa fa-list"></i> Block</label>
         <select id="node-input-cmdblock" style="width:70%">
@@ -240,7 +240,7 @@
         </select>
     </div>
 
-    <!-- Param / macro numbers — shown only when fn=parameters or fn=macro -->
+    <!-- 参数 / 宏编号 —— 仅当 fn=parameters 或 fn=macro 时显示 -->
     <div class="form-row" id="fanuc-row-params" style="display:none">
         <label for="node-input-params">
             <i class="fa fa-hashtag"></i>
@@ -286,9 +286,10 @@
             controller's <code>EW_NOOPT</code>.</dd>
         <dt>Tool Offsets</dt><dd>The tool compensation table: how many offsets the machine
             has (<code>use_no</code>), the memory type, the <code>unit</code>
-            (<code>mm</code>/<code>inch</code>, from parameter 5001 bit 0 — empty when that
-            cannot be read) and every offset's value per type (cutter radius / tool length,
-            wear / geometry). <strong>Read-only</strong> — the node has no write path for
+            (<code>mm</code>/<code>inch</code>, from parameter 5001 bit 0 — empty when
+            that cannot be read, and <code>unit_source</code> says why) and every offset's
+            value per type (cutter radius / tool length, wear / geometry).
+            <strong>Read-only</strong> — the node has no write path for
             offsets. Needs the CNC's tool compensation option; without it the controller
             answers <code>EW_NOOPT</code>.</dd>
         <dt>Alarm Messages</dt><dd>Active alarms with type, code, axis, text. Message text is

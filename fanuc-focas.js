@@ -15,24 +15,24 @@ try {
             `Ensure focas.js is in the same directory as fanuc-focas.js.`
         );
     }
-    // fnToolLife pages on this; an older focas.js without it would leave the page loop
-    // comparing against undefined and never terminating.
+    // fnToolLife 按这个常量分页；旧版 focas.js 没有它，分页循环就会拿 undefined
+    // 比较而永远结束不了。
     if (typeof TOOL_GROUP_PAGE !== 'number') {
         throw new Error(
             `focas.js exported TOOL_GROUP_PAGE as '${typeof TOOL_GROUP_PAGE}' (expected a number). ` +
             `focas.js and fanuc-focas.js are out of sync — update them together.`
         );
     }
-    // The alarm_status / pmc_alarms fields call these. Without the check the failure is
-    // "readalarmstatus2 is not a function" at poll time, once per poll, instead of a
-    // load-time error naming the file that needs updating.
+    // alarm_status / pmc_alarms 两个字段会调用这些方法。没有这项检查的话，失败
+    // 会变成轮询时的 "readalarmstatus2 is not a function"，每次轮询报一次，
+    // 而不是加载时就报错并点名要更新的文件。
     for (const method of ['readalarmstatus2', 'readpmcalarm',
                           'readtofsinfo', 'readtofs', 'tofsTypeName',
-                          // tier-1/2 reads
+                          // 一级/二级读
                           'readcncid', 'readzofsinfo', 'readzofs', 'readseqnum',
                           'readcommand', 'readproginfo', 'readpm_item',
                           'readblkcount', 'gettimer', 'statinfo2', 'readpmc',
-                          // software / PMC title / group tool data
+                          // 软件 / PMC 标题 / 组刀具数据
                           'readsyssoft3', 'readpmctitle', 'read2tlifedata',
                           'readzofsall']) {
         if (typeof Focas.prototype[method] !== 'function') {
@@ -42,8 +42,8 @@ try {
             );
         }
     }
-    // readpmc takes these; an older focas.js would pass undefined as the area code and
-    // the controller would answer EW_RANGE for every read.
+    // readpmc 要用这些；旧版 focas.js 会把 undefined 当区域码传下去，
+    // 控制器就会对每次读取都回 EW_RANGE。
     if (!PMC_AREAS || typeof PMC_AREAS.D !== 'number' || typeof PMC_BYTE !== 'number') {
         throw new Error(
             `focas.js did not export PMC_AREAS / PMC_BYTE. ` +
@@ -55,7 +55,7 @@ try {
 }
 
 
-// ── Lookup tables ─────────────────────────────────────────────────────────────
+// ── 查表 ─────────────────────────────────────────────────────────────
 const AUT_MODES = {
     0:'MDI', 1:'MEMory', 2:'****', 3:'EDIT', 4:'HaNDle',
     5:'JOG', 6:'Teach in JOG', 7:'Teach in HaNDle',
@@ -67,20 +67,19 @@ const RUN_MODES_15 = {
     5:'PRSR', 6:'NSRC', 7:'ReSTaRt*', 8:'ReSET', 13:'HPCC',
 };
 const EMG_STATES = { 0:null, 1:'EMERGENCY', 2:'RESET', 3:'WAIT' };
-// motion is 0 = ***, 1 = MoTioN, 2 = DWeLl, 3 = WAIT. Module-level so fnStatusInfo
-// and fnStatusInfo2 label it the same way — the same field must not be `Moving` from
-// one function and `1` from the other.
+// motion 是 0 = ***、1 = MoTioN、2 = DWeLl、3 = WAIT。放在模块级，是为了让
+// fnStatusInfo 与 fnStatusInfo2 用同一套名字 —— 同一个字段不能在这边叫
+// `Moving`、在那边输出 `1`。
 const MOTION = { 0: 'Stopped', 1: 'Moving', 2: 'Dwelling', 3: 'Waiting' };
 const ALM_STATES = {
     0:null, 1:'ALARM', 2:'BATTERY LOW', 3:'FAN',
     4:'PS WARNING', 5:'FSSB WARNING', 6:'INSULATE WARNING',
     7:'ENCODER WARNING', 8:'PMC ALARM',
 };
-// cnc_rdalmmsg alarm categories. `type` is an index into a per-series enum, NOT a
-// universal code — the same number means different things on different series. The same
-// per-series numbering indexes cnc_alarm/cnc_alarm2's status bitmask, which is why one
-// table serves both (see fnAlarmStatus).
-// FOCAS2 spec: docs/FANUC_Focas_API/Document/SpecE/Misc/cnc_rdalmmsg.xml
+// cnc_rdalmmsg 的报警类别。`type` 是进入**按系列**枚举的一个索引，**不是**通用代码
+// —— 同一个数字在不同系列上含义不同。同一套按系列编号也索引着 cnc_alarm/cnc_alarm2
+// 的状态位掩码，这就是一张表能同时服务两者的原因（见 fnAlarmStatus）。
+// FOCAS2 规格：docs/FANUC_Focas_API/Document/SpecE/Misc/cnc_rdalmmsg.xml
 const ALM_TYPES_15I = {
     0:'Background P/S (BG)', 1:'Foreground P/S (PS)', 2:'Overheat alarm (OH)',
     3:'Sub-CPU error (SB)', 4:'Syncronized error (SN)', 5:'Parameter switch on (SW)',
@@ -106,32 +105,29 @@ const ALM_TYPES_30I = {
 };
 const ALM_TYPE_ALL = -1;   // -1 = all type, valid on every series
 
-// Pick the enum / text width that applies to this controller.
+// 选择适用于这台控制器的枚举 / 文本宽度。
 //
-// The controller's own CNC type decides. cnc_series is only what the flow was configured
-// with, and a flow copied from another machine carries that machine's series — letting it
-// win relabels every alarm while leaving type_code untouched, so a wrong table is silent.
-// It is consulted only when cnc_type says nothing usable.
+// 由控制器自己报的 CNC 类型决定。cnc_series 只是流程配置时写入的值，而从其他机器
+// 拷来的流程带着的是那台机器的系列 —— 让它说了算，会给每条报警贴错标签而
+// type_code 不变，所以错表是无声的。只有在 cnc_type 什么都说不出来时，才参考它。
 //
-// NOTE: cnc_type ' 0' covers the whole 0i family and cannot distinguish 0i-A/B/C (16i enum)
-// from 0i-D/F (30i enum), and the Series selector cannot express that either. 0i-D/F is by
-// far the more common today, so it is the default; the raw numeric code is reported
-// alongside the label so a wrong guess is never silent.
+// 注意：cnc_type `' 0'` 覆盖整个 0i 系列，无法区分 0i-A/B/C（16i 枚举）与
+// 0i-D/F（30i 枚举），系列选择器也表达不了。0i-D/F 今天常见得多，所以它是
+// 默认值；原始数字代码会和标签一起报出来，这样猜错永远不会无声。
 function almSeriesGroup(focas, cncSeries) {
     const t = String((focas.sysinfo && focas.sysinfo.cnctype) || '').trim();
     if (['30', '31', '32', '35'].includes(t))        return '30i';
     if (['16', '18', '21', 'PD', 'PH'].includes(t))  return '16i';   // incl. Power Mate i-D/H
     if (t === '15')                                  return '15i';
-    if (t === 'PM' || t === '0')                     return '30i';   // PMi-A / Series 0i
-    // cnc_type unusable — older firmware or an unexpected value: fall back to the config.
+    if (t === 'PM' || t === '0')                     return '30i';   // PMi-A / 0i 系列
+    // cnc_type 不可用 —— 旧固件或意外值：回退到配置值。
     return cncSeries === '15' ? '15i' : '16i';
 }
 const ALM_TYPES_BY_GROUP = { '15i': ALM_TYPES_15I, '16i': ALM_TYPES_16I, '30i': ALM_TYPES_30I };
-const ALARM_MAX_MSGS = 10;   // messages read per poll
+const ALARM_MAX_MSGS = 10;   // 每次轮询读几条消息
 
-// pmc_rdalmmsg paging. Unlike cnc_rdalmmsg this call reports whether alarms are still
-// waiting, so it pages instead of truncating — capped, because a controller that keeps
-// answering "more" must not be able to run the loop away.
+// pmc_rdalmmsg 的分页。与 cnc_rdalmmsg 不同，这个调用会报告是否还有报警在等，
+// 所以它用分页而不是截断 —— 但要封顶，因为一个一直回“还有”的控制器不能让循环跑飞。
 const PMC_ALARM_PAGE      = 10;   // messages asked for per call
 const PMC_ALARM_MAX_PAGES = 5;
 
@@ -156,14 +152,14 @@ function buildTimer(minVal, msVal = null) {
     return { total_seconds: Math.round(totalSec * 1000) / 1000, formatted };
 }
 
-// ── Function implementations ──────────────────────────────────────────────────
+// ── 各功能实现 ────────────────────────────────────────────────────────
 
 async function fnStatusInfo(focas, runModes) {
     const state = await focas.statinfo();
     if (!state) return null;
-    // mstb is 0 = "***" (others) and 1 = FIN — the M/S/T/B function has FINished, not
-    // "is active". motion is 0 = ***, 1 = MoTioN, 2 = DWeLl, so a dwell is not "Moving".
-    // Both labels used to collapse the enum to a boolean. Spec: cnc_statinfo.xml.
+    // mstb 是 0 = "***"（其他）、1 = FIN —— 表示 M/S/T/B 功能已经 FINished（完成），
+    // 不是“正在活动”。motion 是 0 = ***、1 = MoTioN、2 = DWeLl，所以暂停不是 "Moving"。
+    // 这两个标签以前都被压缩成布尔值。规格：cnc_statinfo.xml。
     return {
         mode:      state.aut in AUT_MODES ? AUT_MODES[state.aut] : String(state.aut),
         run_state: state.run in runModes ? runModes[state.run] : String(state.run),
@@ -177,10 +173,9 @@ async function fnStatusInfo(focas, runModes) {
 
 async function fnSystemInfo(focas) {
     const si = focas.sysinfo;
-    // `axes` is the CURRENT controlled axis count (ASCII, e.g. "05"), not max_axis.
-    // cnc_sysinfo.xml documents both: max_axis is the maximum the CNC can control,
-    // axes is how many it controls now. Reporting max_axis as `axes` said 32 for a
-    // 5-axis machine (measured 2026-11-12 on the 31i at 10.192.233.166).
+    // `axes` 是**当前**受控轴数（ASCII，例如 "05"），不是 max_axis。
+    // cnc_sysinfo.xml 两者都写了：max_axis 是这个 CNC 能控制的上限，axes 是现在
+    // 控制多少个。把 max_axis 当成 `axes` 报，会在 5 轴机器上报 32。
     const cur = parseInt(String(si.axes || '').trim(), 10);
     return {
         cnc_type: si.cnctype.trim(),
@@ -193,7 +188,7 @@ async function fnSystemInfo(focas) {
 }
 
 async function fnTimers(focas) {
-    // FOCAS is strictly sequential — no Promise.all on a single socket
+    // FOCAS 是严格串行的 —— 同一个 socket 上不能用 Promise.all
     const p6750 = await focas.readparam3(ALLAXIS, 6750);
     const p6751 = await focas.readparam3(ALLAXIS, 6751);
     const p6752 = await focas.readparam3(ALLAXIS, 6752);
@@ -233,13 +228,12 @@ async function fnPartCount(focas) {
     };
 }
 
-// ── Tool life ─────────────────────────────────────────────────────────────────
-// One entry per tool group, with the raw values kept alongside the derived ones.
-// Remaining life prefers the CNC's own rest counter when it reports one: with tool
-// life management B it is the value the change decision actually uses and can differ
-// from life-counter. Without B (or on a T series) the spec says life_rest is always
-// 0, so it falls back to life-counter. A group with no life set (0) gets null, not
-// 0, for both remaining and usage — "0 remaining" would read as a spent tool.
+// ── 刀具寿命 ─────────────────────────────────────────────────────────
+// 每个刀具组一条记录，原始值与推导值并存。剩余寿命优先采用 CNC 自己的 rest 计数器
+// （当它报了一个时）：在刀具寿命管理 B 下，那才是换刀判断实际使用的值，可能不同于
+// life-counter。没有 B（或在 T 系列上）时，规格说 life_rest 永远是 0，于是就回退到
+// life-counter。没有设定寿命（0）的组，remaining 与 usage 都给 null 而不是 0 ——
+// “还剩 0”听起来像把已经用完的刀。
 function makeToolGroup(g, usingGroup) {
     const life    = g.count_value;
     const counter = g.counter;
@@ -259,9 +253,9 @@ function makeToolGroup(g, usingGroup) {
     };
 }
 
-// The group closest to needing a change. Null unless some group has actually been used:
-// a group with no life set has a null usage, and one with life set but never used sits at
-// 0% — naming either as "most used" would point at a freshly loaded tool.
+// 最接近需要换刀的组。除非某个组真的被用过，否则为 null：没设寿命的组 usage 是
+// null，而设了寿命但从未用过的组停在 0% —— 把任一个叫成“最常用”都会指向一把刚装上
+// 的刀。
 function pickMostUsedGroup(groups) {
     let best = null;
     let bestUsage = 0;
@@ -273,15 +267,13 @@ function pickMostUsedGroup(groups) {
     return best;
 }
 
-// Tool-life overview (cnc_rdgrpinfo4 + cnc_rdtlinfo + cnc_rdngrp + cnc_rdusegrpid).
-// Needs the CNC's "tool life management" option; without it the per-group read is
-// what surfaces EW_NOOPT. The limits and the group count are display aids, so a
-// failure there falls back to zero rather than sinking the whole item.
+// 刀具寿命总览（cnc_rdgrpinfo4 + cnc_rdtlinfo + cnc_rdngrp + cnc_rdusegrpid）。
+// 需要 CNC 的“刀具寿命管理”选件；没有它时，正是按组读取会抛出 EW_NOOPT。
+// 限值和组数只是展示辅助，所以那里的失败回退成零，而不是把整个条目拖下水。
 //
-// A failed sub-read is NOT reported in the payload. It is logged through `log` so the
-// reason is still recoverable from the Node-RED log, but the payload carries only data:
-// a zero here means "the controller said zero", and a caller that needs to know whether
-// the option is fitted should call the Tool Life function, which raises.
+// 失败的子读取**不**写进载荷。它通过 `log` 记录，所以原因仍能从 Node-RED 日志
+// 找回，但载荷里只装数据：这里的零意味着“控制器说零”，而需要知道选件是否装上的
+// 调用方应该调 Tool Life 这个功能，它会抛异常。
 async function fnToolLife(focas, log) {
     let info = { max_group: 0, max_tool: 0, max_minute: 0, max_cycle: 0 };
     let groupCount = 0;
@@ -296,13 +288,11 @@ async function fnToolLife(focas, log) {
 
     const usingGroup = use.use > 0 ? use.use : null;
 
-    // Read every registered group a page at a time. The controller rejects a single large
-    // cnc_rdgrpinfo4 (see TOOL_GROUP_PAGE) and its capacity is not known up front, so one
-    // big block would fail on some machines and miss groups on others. Each stop matters:
-    // an empty or short page is the last one; reaching the reported group count means we
-    // are done; a page that does not move grpNo forward means the controller ignored it
-    // (looping would repeat the same page forever); and stepping past max_group would be
-    // answered with EW_NUMBER.
+    // 每次一页地读所有已登记组。控制器会拒绝单次大块的 cnc_rdgrpinfo4
+    // （见 TOOL_GROUP_PAGE），而它的容量事先不知道，所以一个大块在部分机器上会失败、
+    // 在另一些机器上会漏组。每个停止条件都有意义：空页或短页就是最后一页；
+    // 达到报告的组数就结束；不推进 grpNo 的页说明控制器忽略了它（继续循环会永远
+    // 重复同一页）；而跨过 max_group 会被回 EW_NUMBER。
     const raw = [];
     const maxGroup = info.max_group > 0 ? info.max_group : Infinity;
     for (let grpNo = 1; ;) {
@@ -317,7 +307,7 @@ async function fnToolLife(focas, log) {
     }
 
     const groups = raw
-        .filter(g => g.n_tool > 0)          // a group with no tools has no life to report
+        .filter(g => g.n_tool > 0)          // 没有刀具的组没有寿命可报
         .map(g => makeToolGroup(g, usingGroup));
 
     await attachGeometryZ(focas, groups, log);
@@ -336,28 +326,26 @@ async function fnToolLife(focas, log) {
     };
 }
 
-// ── GeometryZ: each group's Z geometry offset, the tool-change signal ─────────
-// The platform infers an actual tool change ONLY from this value changing, so a group
-// whose Z cannot be resolved must stay null — "0" would read as a real offset of zero
-// and a null-as-zero would invent a change on every poll.
+// ── GeometryZ：每组的 Z 几何偏置，换刀信号 ─────────────────────────────
+// 平台**只**凭这个值变化推断发生了换刀，所以解不出 Z 的组必须保持 null ——
+// "0" 会被读成一个真实的零偏置，而把 null 当零会每次轮询都凭空造出一次换刀。
 //
-// Two reads, in this order:
-//   1. cnc_rd2tlifedata  → the group's current tool, giving h_code (length offset no.)
-//   2. cnc_rdtofsr       → the offset table, giving that number's Z geometry value
+// 两次读取，按这个顺序：
+//   1. cnc_rd2tlifedata  → 组的当前刀，给出 h_code（长度偏置号）
+//   2. cnc_rdtofsr       → 偏置表，给出那个号的 Z 几何值
 //
-// h_code is preferred over tool_num because it is the number the machine actually
-// applies; on this controller both read 1 for group 1, but they are different fields
-// and only h_code is the compensation number. Matching on tool_num when h_code is 0
-// is the fallback, matching what the collector does.
+// h_code 优先于 tool_num，因为它才是机器实际采用的号；在这台控制器上组 1 两者都
+// 读到 1，但它们是不同字段，只有 h_code 是补偿号。h_code 为 0 时改用 tool_num
+// 匹配，这是回退路径，与 collector 的做法一致。
 //
-// Both reads are best effort: without the tool-life option, or on a machine whose
-// offset table is not readable, the groups simply keep GeometryZ null.
+// 两次读取都是尽力而为：没有刀具寿命选件，或偏置表不可读时，各组就保持
+// GeometryZ 为 null。
 async function attachGeometryZ(focas, groups, log) {
     if (!groups.length) return;
 
-    // The offset table is one read, shared by every group. Its type labels are per
-    // machine (M series has tool length, T series has Z), so the Z column is resolved
-    // by label rather than by a hard-coded index.
+    // 偏置表只读一次，由所有组共享。它的类型标签按机型不同
+    // （M 系列是刀具长度，T 系列是 Z），所以 Z 那一列是按标签解析的，
+    // 而不是靠一个写死的下标。
     let offsets = null;
     try { offsets = await fnToolOffsets(focas); }
     catch (e) { log('tool_life.tool_offsets_for_geometry', e); }
@@ -366,17 +354,17 @@ async function attachGeometryZ(focas, groups, log) {
     const byNumber = new Map();
     for (const entry of offsets.offsets) byNumber.set(entry.number, entry);
 
-    // The Z column is resolved by LABEL, not by a fixed type index: M series calls it
-    // "tool length geometry" and T series "Z geometry", under different type numbers.
+    // Z 列是按**标签**解析的，不是按固定的类型下标：M 系列叫它
+    // "tool length geometry"，T 系列叫 "Z geometry"，而两者的类型编号不同。
     const zType = (offsets.types || []).find(t => Z_GEOMETRY_LABELS.has(t.label));
-    if (!zType) return;               // machine has no Z geometry column at all
+    if (!zType) return;               // 这台机器根本没有 Z 几何列
 
     for (const group of groups) {
         let tool = null;
         try { tool = await focas.read2tlifedata(group.group, 0); }
         catch (e) {
-            // EW_NUMBER is the normal answer for a group with no current tool; the
-            // rest are logged. Either way the group keeps a null GeometryZ.
+            // EW_NUMBER 是没有当前刀的组的正常应答；其余会被记录。
+            // 无论哪种情况，这个组的 GeometryZ 都保持 null。
             if (!/EW_NUMBER/.test(String(e && e.message || e)))
                 log(`tool_life.rd2tlifedata(${group.group})`, e);
         }
@@ -395,19 +383,17 @@ async function attachGeometryZ(focas, groups, log) {
     }
 }
 
-// The labels that carry the Z (tool length) geometry compensation, per machine type.
-// M series: "tool length geometry". T series: "Z geometry". A 30i milling-turning
-// composite reports both, and Z is the turning one.
+// 携带 Z（刀具长度）几何补偿的标签，按机型不同。M 系列："tool length geometry"。
+// T 系列："Z geometry"。30i 铣削-车削复合机两者都报，而 Z 是车削那个。
 const Z_GEOMETRY_LABELS = new Set(['tool length geometry', 'Z geometry']);
 
 async function fnAlarmMessages(focas, cncSeries) {
     const group = almSeriesGroup(focas, cncSeries);
     const types = ALM_TYPES_BY_GROUP[group];
-    // cnc_rdalmmsg caps a message at 32 characters on every series — the spec says so
-    // and points at cnc_rdalmmsg2 for the 30i family. Asking this call for 64 was never
-    // supported: it has no text-length argument in its C signature, so a controller that
-    // ignored the extra word would have answered 32 and every record would have been
-    // sliced at the wrong stride. The 32 is passed explicitly so the intent is visible.
+    // cnc_rdalmmsg 在每个系列上把一条消息限在 32 个字符 —— 规格这么写，并指出
+    // 30i 系列要用 cnc_rdalmmsg2。向这个调用要 64 从来就不被支持：它的 C 签名里没有
+    // 文本长度参数，所以一个忽略多余字的控制器会回 32，而每条记录都会被按错步长切。
+    // 这里的 32 显式传进去，是为了让意图可见。
     const alarms = await focas.readalarmcode(ALM_TYPE_ALL, 1, ALARM_MAX_MSGS, 32);
 
     return (alarms || []).map(a => ({
@@ -419,21 +405,20 @@ async function fnAlarmMessages(focas, cncSeries) {
     }));
 }
 
-// ── Alarm status word (cnc_alarm2) ────────────────────────────────────────────
-// The same alarm *categories* cnc_rdalmmsg lists, but as a bitmask instead of a list:
-// bit N of the status word is the condition that cnc_rdalmmsg reports as `type` N.
-// The per-series tables line up exactly (15i bit #07 is PMC error and #08 external
-// alarm message; 30i puts EX at #15 and PMC error at #19), so the table above is
-// reused rather than written out twice. SpecE/Misc/cnc_alarm.xml vs cnc_rdalmmsg.xml.
+// ── 报警状态字（cnc_alarm2） ────────────────────────────────────────────
+// 与 cnc_rdalmmsg 列出的**同一套报警类别**，但以位掩码而不是列表的形式：
+// 状态字的第 N 位，就是 cnc_rdalmmsg 以 `type` N 报告的那个条件。按系列的表完全
+// 对得上（15i 的 bit #07 是 PMC 错误、#08 是外部报警消息；30i 把 EX 放在 #15、
+// PMC 错误放在 #19），所以上面那张表可以直接复用，而不是写两遍。
+// SpecE/Misc/cnc_alarm.xml 与 cnc_rdalmmsg.xml。
 //
-// Read through cnc_alarm2, not cnc_alarm. This node is FOCAS2/Ethernet only, and the
-// SDK's support matrix marks the 16-bit cnc_alarm unsupported ("X") over Ethernet on
-// 16i/18i/21i; it also cannot carry the upper bits the 30i family uses. It costs
-// nothing to prefer the wider call — captured traffic shows the library sending a
-// byte-identical request for both and only the struct width differing (docs/notes.md).
+// 通过 cnc_alarm2 读，不是 cnc_alarm。本节点只走 FOCAS2/Ethernet，而 SDK 的支持矩阵
+// 把 16 位的 cnc_alarm 在 16i/18i/21i 上标为 Ethernet 不支持（"X"）；它也装不下
+// 30i 系列用的高位。改用更宽的那个调用零成本 —— 库对两者发出的请求逐字节相同，
+// 只是结构宽度不同。
 //
-// The word can be set with nothing in active_alarms to match it: a status bit is a
-// condition, not necessarily one the controller turns into a message.
+// 状态字可以置位而 active_alarms 里没有任何东西对应它：状态位是一种条件，
+// 不一定被控制器变成一条消息。
 async function fnAlarmStatus(focas, cncSeries) {
     const types = ALM_TYPES_BY_GROUP[almSeriesGroup(focas, cncSeries)];
     const st    = await focas.readalarmstatus2();
@@ -443,54 +428,48 @@ async function fnAlarmStatus(focas, cncSeries) {
     };
 }
 
-// ── PMC alarms (pmc_rdalmmsg) ─────────────────────────────────────────────────
-// The PMC's own ERxx/WNxx messages — ROM parity, I/O allocation errors, ladder size
-// errors. These are the PMC failing, NOT the ladder's external (EX) messages: those
-// arrive as CNC alarms and live in active_alarms, which is why this is its own field
-// rather than being merged in.
+// ── PMC 报警（pmc_rdalmmsg） ─────────────────────────────────────────────
+// PMC 自己的 ERxx/WNxx 消息 —— ROM 校验、I/O 分配错误、梯图尺寸错误。
+// 这些是 PMC 本身出毛病，**不是**梯图的外部（EX）消息：后者以 CNC 报警的形式到
+// 达、住在 active_alarms 里，所以这里是单独一个字段而不是并进去。
 async function fnPmcAlarms(focas) {
     const out = [];
-    let sNumber = 1;                    // s_number is 1-based
+    let sNumber = 1;                    // s_number 从 1 开始
     for (let page = 0; page < PMC_ALARM_MAX_PAGES; page++) {
         const r = await focas.readpmcalarm(sNumber, PMC_ALARM_PAGE);
         for (const a of r.alarms) out.push({ message: a.message });
-        // Stop unless there is genuinely more to ask for; a "more" with nothing read
-        // would advance sNumber by nothing and loop on the same page.
+        // 除非确实还有可问的，否则停下；一个什么都没读到却报“还有”的回包会让
+        // sNumber 原地踏步，在同一页上死循环。
         if (!r.more || r.read_num <= 0) break;
         sNumber += r.read_num;
     }
     return out;
 }
 
-// ── Tool offsets (read-only) ──────────────────────────────────────────────────
-// The compensation table: how many offsets the machine has, and the values. Read with
-// cnc_rdtofsinfo + cnc_rdtofsr, whose opcodes were captured from the vendor library
-// (0x0a and 0x08 — see docs/notes.md; the 0x2c/0x2d/0x2e that look adjacent are other
-// functions and answer the same bytes for every argument).
+// ── 刀具偏置（只读） ──────────────────────────────────────────────────
+// 补偿表：机器有多少个偏置，以及它们的值。用 cnc_rdtofsinfo + cnc_rdtofsr 读；
+// 那些看起来很接近的 0x2c/0x2d/0x2e 是别的函数，对任何参数都回同样的字节。
 //
-// Only reads. There is no write path here on purpose: a wrong write opcode changes a
-// machine's offsets, and none of the write calls has been captured.
+// 只有读。这里故意没有写路径：写 opcode 一旦错了会改变机器的偏置，
+// 而且这些写调用都没有可靠依据。
 //
-// The range form is used because it is 33x faster than one call per offset — measured
-// on the 31i at 10.192.233.166, 396 single reads took 5.5 s against 163 ms for four
-// range reads. Its `type` numbering is NOT the single form's, though: measured over
-// the whole table, range type = 3 - single type, so the spec's enum (which the single
-// form follows) is mapped onto it here rather than being assumed.
-const TOFS_MAX_OFFSETS = 999;   // the largest table the spec lists; a bad use_no is clamped
+// 用范围形式，因为它比逐个偏移调用快得多：396 次单读耗时 5.5 s，而四次范围读
+// 163 ms。但它的 `type` 编号**不是**单读形式那一套：range type = 3 - single type，
+// 所以这里是按实际关系把规格枚举（单读形式遵循的那个）映射上去的，而不是假设。
+const TOFS_MAX_OFFSETS = 999;   // 规格列出的最大表；use_no 不对时会被夹紧
 
-// single type (spec enum) → range type. Measured 2026-11-13 on the 31i at
-// 10.192.233.166 over offsets 1..20: single 0↔range 3, 1↔2, 2↔1, 3↔0.
+// 单读类型（规格枚举）→ range 类型：single 0↔range 3、1↔2、2↔1、3↔0。
 const TOFS_RANGE_TYPE = { 0: 3, 1: 2, 2: 1, 3: 0 };
 
 async function fnToolOffsets(focas) {
     const info = await focas.readtofsinfo();
-    // The four types an M series has: cutter radius and tool length, wear and geometry.
-    // A T series has X/Z/nose-R under the same numbers, so the label comes from the
-    // controller's mt_type via tofsTypeName().
+    // M 系列有这四种类型：刀尖半径与刀具长度，各分磨损和几何。
+    // T 系列在同样的编号下是 X/Z/刀尖 R，所以标签来自控制器的 mt_type，
+    // 经 tofsTypeName() 取得。
     const TYPES = [0, 1, 2, 3];
     const count = Math.min(Math.max(0, info.use_no | 0), TOFS_MAX_OFFSETS);
 
-    // One range read per type, then transpose into one entry per offset number.
+    // 每种类型一次范围读，然后转置成每个偏置号一条。
     const byType = {};
     for (const t of TYPES) {
         const rangeType = TOFS_RANGE_TYPE[t];
@@ -515,46 +494,62 @@ async function fnToolOffsets(focas) {
         ofs_type: info.ofs_type,
         memory:   info.memory,
         use_no:   info.use_no,
-        // The unit comes from parameter 5001 bit 0 (input unit: 0 = metric, 1 = inch),
-        // the same source the collector reads for its tool-offset tables. Read here
-        // rather than in the caller so every consumer of Tool Offsets gets it: a raw
-        // 129965 with no unit cannot be shown as a length.
+        // 单位来自参数 5001 的 bit 0（输入单位：0 = 公制，1 = 英寸），来源与
+        // collector 读刀具偏置表时用的那个相同。在这里读而不是交给调用方，
+        // 是为了每个用到 Tool Offsets 的消费者都拿得到：一个没有单位的
+        // 原始值 129965 无法当作长度展示。
         //
-        // Best effort. A controller that will not answer the parameter leaves unit ''
-        // and says so in `unit_source`, rather than reporting "mm" by default —
-        // a wrong unit is worse than an unknown one.
-        unit:        await readLengthUnit(focas),
-        unit_source: 'parameter 5001 bit 0',
+        // 尽力而为。控制器不答这个参数时 unit 留空，并在 `unit_source` 里说明原因，
+        // 而不是默认报 "mm" —— 错的单位比不知道单位更糟。`unit_source` 是 README
+        // 承诺过的字段，所以它不能在没读到时声称读到了。
+        ...await readLengthUnit(focas),
         types:    TYPES.map(t => ({ type: t, label: focas.tofsTypeName(t) })),
         offsets,
     };
 }
 
-// Parameter 5001 bit 0 is the input unit: 0 = metric (mm), 1 = inch.
-// Returns 'mm' / 'inch', or '' when the parameter cannot be read.
+// 参数 5001 的 bit 0 是输入单位：0 = 公制（mm），1 = 英寸（inch）。
+// 返回 { unit, unit_source }。
+//
+// 两个失败路径在 unit_source 里写法不同，但含义是一一对应的：
+//   unreadable   = 这次读取根本没拿到应答（传输/会话失败，地址等），
+//                  readparam3 不会为“控制器拒绝”抛异常，它返回 null。
+//   value absent = 控制器应答了，但回包里没有 5001 的值。
+// 两者都不是“这台机器没有 5001”的可靠证据——拒绝和空应答在 focas.js 里落成同一个
+// null，所以这里只陈述看到什么，不猜测为什么。
 async function readLengthUnit(focas) {
+    let p;
     try {
-        const p = await focas.readparam3(ALLAXIS, 5001);
-        const rec = p && p[5001];
-        const raw = rec && rec.data && rec.data[0];
-        if (raw === null || raw === undefined) return '';
-        return (Number(raw) & 1) ? 'inch' : 'mm';
+        p = await focas.readparam3(ALLAXIS, 5001);
     } catch (e) {
-        return '';
+        return { unit: '', unit_source: `parameter 5001 unreadable: ${(e && e.message) || e}` };
     }
+    const rec = p && p[5001];
+    const raw = rec && rec.data && rec.data[0];
+    if (raw === null || raw === undefined)
+        return { unit: '', unit_source: 'parameter 5001 read, value absent' };
+    // dec 非 0 就表示这是个 real 参数，值已经被解码器乘过 10^-dec，低位 bit 的含义不再确定。
+    // 只看解码后的数值会漏：prm 6500 / dec 2 解码成 65（整数，&1 = 1），会把公制报成英寸。
+    // 所以 dec 必须从记录里带过来，而不是靠“值是不是整数”来猜。
+    // 没有可读的 bit 时走“未知”，绝不默认 mm。
+    if (rec.dec)
+        return { unit: '', unit_source: `parameter 5001 read, dec ${rec.dec} — bit 0 not readable` };
+    // 兜底：dec 缺失（旧回包或非 real 分支）而值仍不是整数时，同样不下结论。
+    const v = Number(raw);
+    if (!Number.isInteger(v))
+        return { unit: '', unit_source: `parameter 5001 read, scaled value ${v} — bit 0 not readable` };
+    return { unit: (v & 1) ? 'inch' : 'mm', unit_source: 'parameter 5001 bit 0' };
 }
 
 async function fnAxesData(focas, axisType) {
-    // Each sub-type delegates to the matching reader in focas.js; the position ones
-    // are the `what` bitmask readaxes() takes.
+    // 每个子类型都交给 focas.js 里对应的读取器；位置类的就是 readaxes() 接收的 `what` 位掩码。
     switch (axisType) {
         case 'feedrate':
             return { actual_feedrate_mm_min: await focas.readactfeed() };
         case 'spindle_speed':
             return { actual_spindle_rpm: await focas.readactspindlespeed() };
         case 'spindle_load': {
-            // One value per spindle; the scalar is the first spindle so existing
-            // flows keep working, the array carries the rest.
+            // 每个主轴一个值；标量给第一个主轴，这样已有流程不用改，数组里装剩下的。
             const loads = await focas.readspmeter();
             return {
                 spindle_load_percent:  loads.length ? loads[0] : null,
@@ -570,9 +565,8 @@ async function fnAxesData(focas, axisType) {
             };
         }
         case 'servo_current': {
-            // Same opcode as the load meter, read with the selector that makes the
-            // controller answer in Ampere. Reported as a magnitude like the per-cent
-            // array, so a regenerating axis reads positive here too.
+            // 与负载表同一个 opcode，只是用这个选择器让控制器以安培回。
+            // 与百分比数组一样按量值报告，所以一个发电制动的轴在这里也读正数。
             const amps = await focas.readservocurrent();
             return {
                 servo_load_current_amps: amps,
@@ -592,9 +586,9 @@ async function fnAxesData(focas, axisType) {
     }
 }
 
-// Every axes reading All Data carries, in one block, in this order — the servo readings
-// sit together, and feedrate / spindle speed are left out because they already have their
-// own fields under feedrate_spindle.
+// All Data 携带的全部轴读数，一块、按这个顺序 —— 伺服类读数排在一起，
+// feedrate / spindle speed 不在里面，因为它们已经有自己的
+// feedrate_spindle 字段了。
 const AXES_SUBTYPES_ALL = [
     'abs_pos', 'machine_pos', 'rel_pos', 'dist_to_go',
     'servo_load', 'servo_current', 'spindle_load',
@@ -609,7 +603,7 @@ async function fnAxesDataAll(focas) {
 }
 
 async function fnParameters(focas, paramNums) {
-    // paramNums is a comma-separated string of parameter numbers
+    // paramNums 是逗号分隔的参数号字符串
     const nums = String(paramNums).split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
     const result = {};
     for (const n of nums) {
@@ -629,35 +623,31 @@ async function fnMacro(focas, macroNums) {
     return result;
 }
 
-// ── Tier-1/2 reads ───────────────────────────────────────────────────────────
-// Every function below is read-only and none of them pauses CNC-side history
-// sampling. Their opcodes and wire layouts were captured on 2026-11-13 and are
-// written up in docs/notes.md.
+// ── 一级/二级读 ─────────────────────────────────────────────────────────
+// 下面每个函数都只读，且没有一个会暂停 CNC 侧的历史采样。
 //
-// Series support is NOT uniform. From each function's SpecE <support> table
-// (O = both, E = Ethernet only, H = HSSB only, X = cannot be used) — this node is
-// Ethernet, so H and X both mean "not on this machine":
+// 系列支持**不**统一。摘自每个函数的 SpecE <support> 表
+// （O = 两者都行，E = 仅 Ethernet，H = 仅 HSSB，X = 不能使用）—— 本节点走
+// Ethernet，所以 H 和 X 都意味着“这台机器上没有”：
 //
-//   cnc_rdcncid     0i-D/F, 30i only
-//   cnc_statinfo2   0i-D/F, 30i only
-//   cnc_rdpm_item   16i-B and later
-//   cnc_rdcommand   15i, 0i-D/F, 30i (NOT 16i/18i/21i — those need cnc_modal)
-//   the rest        15i and later, but HSSB-only on the non-i series
+//   cnc_rdcncid     仅 0i-D/F、 30i
+//   cnc_statinfo2   仅 0i-D/F、 30i
+//   cnc_rdpm_item   16i-B 及以后
+//   cnc_rdcommand   15i、0i-D/F、30i（**不是** 16i/18i/21i —— 那些要 cnc_modal）
+//   其余            15i 及以后，但在非 i 系列上仅 HSSB
 //
-// A failure there is EW_FUNC (1) or EW_NODLL (-15), which is "this series does not
-// have it", not a fault. That is why these are NOT in All Data's mandatory path.
+// 那里的失败是 EW_FUNC (1) 或 EW_NODLL (-15)，意思是“这个系列没有它”，不是故障。
+// 这就是为什么它们**不**在 All Data 的必选路径里。
 
-// The machine's stable identity. This is the only identifier here that survives a
-// software upgrade, so a multi-machine deployment should key on it rather than on
-// cnc_sysinfo's series/version, which every machine of the same model shares.
+// 机器的稳定标识。这是这里唯一一个能在软件升级后存活的标识，所以多机部署应该以它
+// 为键，而不是以 cnc_sysinfo 的 series/version —— 同型号的每台机器都一样。
 async function fnMachineId(focas) {
     const id = await focas.readcncid();
     return { cncid: id.hex, cncid_values: id.values };
 }
 
-// The system software list — series/version per software id. This is a low-frequency
-// read (the platform asks for it every 30 minutes): a controller reports ~20 entries
-// and almost never changes between polls.
+// 系统软件列表 —— 每个软件 id 的系列/版本。这是低频读取（平台 30 分钟要一次）：
+// 控制器大约报 20 条，而两次轮询之间几乎不会变。
 async function fnSystemSoftware(focas) {
     const list = await focas.readsyssoft3();
     return {
@@ -666,22 +656,20 @@ async function fnSystemSoftware(focas) {
     };
 }
 
-// The PMC title: machine-tool builder, model, and the NC/PMC type string. Like the
-// software list this is effectively static — it is what makes the platform's device
-// row show "DMG MORI / NH DMU SERIES" instead of a bare machine id.
+// PMC 标题：机床厂名、型号，以及 NC/PMC 类型串。与软件列表一样，它实际上是静态的
+// —— 正是它让平台的设备行显示 "DMG MORI / NH DMU SERIES"，而不是一个光秃秃的机器 id。
 async function fnPmcTitle(focas) {
     return await focas.readpmctitle();
 }
 
-// Work-zero offsets: the count, then one value per offset per axis. The axis count
-// comes from the controller, never from the configured maximum.
+// 工件零点偏移：先数量，然后每个偏移每个轴一个值。轴数来自控制器，
+// 永远不用配置的最大值。
 async function fnWorkZeroOffsets(focas, maxAxis) {
     const info = await focas.readzofsinfo();
-    // cnc_rdzofsinfo reports the NUMBER of offsets available, and the spec numbers them
-    // 0..use_no-1: 0 is the external work zero, 1..6 are G54..G59, 7.. are G54.1Pn.
-    // Measured on this 31i: use_no = 307, number 306 answers, number 307 is EW_NUMBER.
-    // So the loop is 0..use_no-1 — starting at 1 drops the external offset, and running
-    // to use_no requests one number that does not exist.
+    // cnc_rdzofsinfo 报的是可用偏置的**数量**，而规格把它们编号为 0..use_no-1：
+    // 0 是外部零点，1..6 是 G54..G59，7.. 是 G54.1Pn。第 use_no-1 号有应答，
+    // 而 use_no 号是 EW_NUMBER。所以循环是 0..use_no-1 —— 从 1 开始会丢掉外部偏置，
+    // 而跑到 use_no 会请求一个不存在的号。
     const useNo = Math.max(0, info.use_no | 0);
     const axes = Math.max(1, maxAxis | 0);
 
@@ -689,14 +677,12 @@ async function fnWorkZeroOffsets(focas, maxAxis) {
     for (let n = 0; n < useNo; n++) {
         const entry = { number: n, values: {} };
 
-        // ALL_AXIS first: one round trip per offset instead of one per axis. On a
-        // 307-offset 5-axis table that is 307 calls rather than 1535 — measured 21.5 s
-        // against ~4 s. A controller that refuses ALL_AXIS answers null and falls
-        // through to the per-axis path below, so this is a pure speed-up.
+        // 先试 ALL_AXIS：每个偏移一次往返，而不是每个轴一次（大表上是几十倍差距）。
+        // 拒绝 ALL_AXIS 的控制器回答 null，于是落到下面的逐轴路径，所以这只是纯粹的提速。
         //
-        // A THROW here is not a refusal — it is a fault in this file, and swallowing it
-        // would silently turn the speed-up into a 21-second path that still returns the
-        // right answer. Propagate it so the bug surfaces instead of costing every poll.
+        // 这里的**抛异常**不是拒绝 —— 是本文件里的故障，把它吞掉会把提速静默地变成
+        // 一条 21 秒的路径，而且仍然返回正确答案。所以要传播出去，让 bug 浮出水面，
+        // 而不是每次轮询都付代价。
         const all = await focas.readzofsall(n);
 
         if (all && all.length >= axes) {
@@ -715,8 +701,7 @@ async function fnWorkZeroOffsets(focas, maxAxis) {
                 const r = await focas.readzofs(n, a);
                 entry.values[a] = { value: r.value, raw: r.raw, dec: r.dec, unit: r.unit };
             } catch (e) {
-                // An axis the table does not have answers EW_ATTRIB; that is a
-                // property of the table, not a failure of the read.
+                // 表里没有的轴会回 EW_ATTRIB；这是表的属性，不是读取失败。
                 entry.values[a] = null;
             }
         }
@@ -725,28 +710,28 @@ async function fnWorkZeroOffsets(focas, maxAxis) {
     return { use_no: info.use_no, axis_count: axes, offsets };
 }
 
-// Sequence number of the block being executed. A program with no N numbers leaves
-// this at the last one it saw, so it is a progress hint, not an exact position.
+// 正在执行的那段的顺序号。没有 N 号的程序会让它停在最后一个见到的值，
+// 所以它只是个进度提示，不是精确位置。
 async function fnSequenceNumber(focas) {
     return { sequence_number: await focas.readseqnum() };
 }
 
-// Modal and commanded F/S/T/B. `present` comes from flag bit 0x0800, which is what
-// separates "no command" from "command is zero".
+// 模态与指令的 F/S/T/B。`present` 来自 flag 的 0x0800 位，它就是区分
+// “没有指令”和“指令值为零”的依据。
 async function fnCommand(focas, which) {
     const type = which === 'commanded' ? -2 : -1;
     const records = await focas.readcommand(type, 1);
     const out = {};
     for (const r of records) {
         if (!r.present) continue;
-        // M codes carry a number (M1..M5); the others do not.
+        // M 码带编号（M1..M5）；其他不带。
         const key = r.number ? `${r.address}${r.number}` : r.address;
         out[key] = { value: r.value, raw: r.raw, dec: r.dec, address: r.address, number: r.number };
     }
     return { block: which === 'commanded' ? 'commanded' : 'modal', commands: out };
 }
 
-// Program memory: registered/available programs and used/unused memory.
+// 程序内存：已登记/可用程序数，以及已用/未用内存。
 async function fnProgramMemory(focas) {
     const p = await focas.readproginfo();
     const total = p.used_mem + p.unused_mem;
@@ -755,13 +740,13 @@ async function fnProgramMemory(focas) {
         available_programs:  p.available,
         used_memory:         p.used_mem,
         unused_memory:       p.unused_mem,
-        // A percentage needs a denominator; 0 total is null, not 0 %.
+        // 百分比需要分母；总计为 0 时给 null，不是 0 %。
         used_percent: total > 0 ? Math.round(p.used_mem * 1000 / total) / 10 : null,
     };
 }
 
-// The CNC's maintenance items. `total`/`remain` are in whatever unit `type` selects
-// and the interface does not return that unit, so the raw numbers are kept.
+// CNC 的维护项目。`total`/`remain` 的单位由 `type` 选择，而接口不返回那个单位，
+// 所以保留原始数字。
 async function fnMaintenance(focas) {
     const items = await focas.readpm_item(1, 10);
     return {
@@ -772,7 +757,7 @@ async function fnMaintenance(focas) {
             total:  it.total,
             remain: it.remain,
             stat:   it.stat,
-            // A percentage needs a denominator; 0 total is null, not 0 %.
+            // 百分比需要分母；总计为 0 时给 null，不是 0 %。
             remain_percent: it.total > 0
                 ? Math.round(it.remain * 1000 / it.total) / 10
                 : null,
@@ -780,14 +765,13 @@ async function fnMaintenance(focas) {
     };
 }
 
-// The block counter. Needs the program-restarting option; without it the controller
-// answers EW_NOOPT (6), which is "not fitted", not a fault.
+// 段计数器。需要程序重启选件；没有它时控制器回 EW_NOOPT (6)，那是“没装”，不是故障。
 async function fnBlockCount(focas) {
     return { block_count: await focas.readblkcount() };
 }
 
-// The CNC calendar. One call returns both date and time; focas.js reads twice
-// because the first call of a session can carry stale bytes in the tail.
+// CNC 日历。一次调用能回日期和时间两半；focas.js 读两次，是因为会话的第一次调用
+// 尾部可能带着旧字节。
 async function fnCalendar(focas) {
     const t = await focas.gettimer();
     const pad = (v, n = 2) => String(v).padStart(n, '0');
@@ -796,21 +780,19 @@ async function fnCalendar(focas) {
         hour: t.hour, minute: t.minute, second: t.second,
         date: `${pad(t.year, 4)}-${pad(t.month)}-${pad(t.day)}`,
         time: `${pad(t.hour)}:${pad(t.minute)}:${pad(t.second)}`,
-        // The CNC clock carries no timezone. Do not label it UTC or local.
+        // CNC 时钟不带时区。不要把它标成 UTC 或本地。
         iso_like: `${pad(t.year, 4)}-${pad(t.month)}-${pad(t.day)}T` +
                   `${pad(t.hour)}:${pad(t.minute)}:${pad(t.second)}`,
     };
 }
 
-// The extended run status. Only 0i-D/F and 30i have it; elsewhere it is EW_FUNC.
+// 扩展的运行状态。只有 0i-D/F 和 30i 有；其他机器上是 EW_FUNC。
 //
-// The fields that cnc_statinfo also reports are labelled with the SAME tables
-// fnStatusInfo uses, so a flow can read either function and get the same strings.
-// Returning raw enums here would mean the same field is `MEMory` from one function
-// and `1` from the other, which is a trap for whoever wires them together.
-// The fields cnc_statinfo does not have (warning, o3d_check, ext_option, restart)
-// are raw: their enums are not the same across series and nothing here interprets
-// them.
+// cnc_statinfo 也报的那些字段，用的是 fnStatusInfo 的**同一套表**，所以一个流程
+// 读哪个函数拿到的字符串都一样。这里返回原始枚举会导致同一个字段在这边叫
+// `MEMory`、在那边输出 `1`，对把它们接起来的人就是个坑。
+// cnc_statinfo 没有的那些字段（warning、o3d_check、ext_option、restart）是原始的：
+// 它们的枚举按系列不同，这里不做解释。
 async function fnStatusInfo2(focas, runModes) {
     const s = await focas.statinfo2();
     return {
@@ -824,7 +806,7 @@ async function fnStatusInfo2(focas, runModes) {
                                                     : `UNKNOWN(${s.emergency})`,
         alarm:          (s.alarm in ALM_STATES) ? ALM_STATES[s.alarm] : `ALARM(${s.alarm})`,
         edit:           s.edit ? 'Active' : 'Inactive',
-        // Not in cnc_statinfo; raw, because the enum is per-series.
+        // 不在 cnc_statinfo 里；原样返回，因为枚举是按系列的。
         warning:        s.warning,
         o3d_check:      s.o3dchk,
         ext_option:     s.ext_opt,
@@ -832,24 +814,24 @@ async function fnStatusInfo2(focas, runModes) {
     };
 }
 
-// ── PMC data window ──────────────────────────────────────────────────────────
-// The one read here that reaches machine-builder signals rather than FANUC's own
-// data: door interlocks, clamps, cycle-complete, counters, whatever the ladder
-// exposes. The address map is the machine builder's, so nothing here interprets it.
+// ── PMC 数据窗口 ───────────────────────────────────────────────────────
+// 这是这里唯一一个能读到机床厂家信号、而不是 FANUC 自己数据的读操作：
+// 门锁互锁、卡盘、循环完成、计数器，以及梯图暴露出来的任何东西。
+// 地址映射是机床厂家的，所以这里不对它做任何解释。
 //
-// `params` is a comma-separated list of specs, each `<area><address>[:<type>]`:
+// `params` 是逗号分隔的规格列表，每项是 `<area><address>[:<type>]`：
 //
-//     R0.0        one bit of R0
-//     R0          R0 as a byte
-//     D100:word   D100 as a 16-bit word
-//     D100:long   D100 as a 32-bit long
-//     K0.0        one bit of K0
+//     R0.0        R0 的某一位
+//     R0          把 R0 当一个字节
+//     D100:word   D100 当 16 位字
+//     D100:long   D100 当 32 位 long
+//     K0.0        K0 的某一位
 //
-// A bit spec reads the byte holding the bit and masks it here, because the wire
-// returns one byte per bit and the caller should not have to know that.
-// The PMC data-type ENUM (FwSymbol.h: byte 0, word 1, long 2) is not the byte
-// WIDTH of that type (1, 2, 4). Keeping them apart matters: passing the enum where a
-// width is expected asks for a 1-byte range and the controller answers 1 byte.
+// bit 规格读的是“装着这一位的那个字节”并在本地做掩码，因为线上每个位回一个字节，
+// 调用方不该被要求知道这件事。
+// PMC 的数据类型**枚举**（FwSymbol.h：byte 0、word 1、long 2）不是该类型的
+// 字节**宽度**（1、2、4）。把两者分开很重要：在本该传宽度的地方传枚举，会请求
+// 一个 1 字节的范围，而控制器就回 1 个字节。
 const PMC_TYPE_NAMES = { byte: PMC_BYTE, word: PMC_WORD, long: PMC_LONG };
 const PMC_TYPE_WIDTH = { byte: 1, word: 2, long: 4 };
 
@@ -861,7 +843,7 @@ function parsePmcSpec(spec) {
     const address = parseInt(m[2], 10);
     const bit = m[3] === undefined ? null : parseInt(m[3], 10);
     if (bit !== null && (bit < 0 || bit > 7)) return null;
-    // A bit spec reads the byte holding the bit; anything else defaults to byte.
+    // bit 规格读“装着这一位的字节”；其他默认按字节。
     const typeName = m[4] || 'byte';
     return { spec: String(spec).trim(), area, address, bit, typeName };
 }
@@ -887,7 +869,7 @@ async function fnPmcRead(focas, params) {
 
     const values = [];
     for (const p of parsed) {
-        // The byte WIDTH of the requested type, not its enum value.
+        // 请求类型的字节**宽度**，不是它的枚举值。
         const width = PMC_TYPE_WIDTH[p.typeName];
         const end = p.address + width - 1;
         const raw = await focas.readpmc(p.area, p.address, end, PMC_BYTE);
@@ -900,9 +882,8 @@ async function fnPmcRead(focas, params) {
                 byte,
             });
         } else {
-            // readpmc was asked for bytes; assemble the wider value here so there is
-            // one ordering rule (little-endian within each 2-byte word) rather than
-            // three. See decodePmcBytes in focas.js.
+            // readpmc 是按字节请求的；在这里拼出更宽的值，这样只有一套字节序
+            // 规则（每个 2 字节字内部小端），而不是三套。见 focas.js 的 decodePmcBytes。
             let value;
             if (width === 1) value = raw[0];
             else if (width === 2) value = raw[0] | (raw[1] << 8);
@@ -917,25 +898,22 @@ async function fnPmcRead(focas, params) {
     return { values };
 }
 
-// ── All-in-one (legacy behaviour) ────────────────────────────────────────────
+// ── 全量读取（旧行为） ────────────────────────────────────────────────
 async function fnAll(focas, runModes, cncSeries, log) {
-    // Each field is read independently: one failing function degrades that field to null
-    // instead of blanking the whole snapshot.
+    // 每个字段独立读取：一个函数失败只把那个字段降级成 null，而不是把整个快照抹掉。
     //
-    // A failed field is `null` and the reason goes BOTH to the Node-RED log through
-    // `log` and to `errors` on the payload, keyed by field name:
+    // 失败的字段是 `null`，原因**同时**经 `log` 进 Node-RED 日志、并写进载荷的
+    // `errors`，以字段名为键：
     //
     //     errors: { active_alarms: { code: 6, name: 'EW_NOOPT', error: '…' } }
     //
-    // The error channel is additive: `null` still means "not read", `[]` means "read
-    // cleanly, found nothing", and a number means the controller reported that number.
-    // A consumer that ignores `errors` behaves exactly as before; one that reads it can
-    // tell EW_NOOPT ("option not fitted") from EW_HANDLE ("session lost"), which the
-    // log alone cannot deliver to a remote MQTT consumer.
+    // 错误通道是叠加上去的：`null` 仍表示“没读到”，`[]` 表示“读得干净、什么都没找到”，
+    // 数字表示控制器报的就是这个数。忽略 `errors` 的消费者行为与以前完全一样；
+    // 读它的消费者能区分 EW_NOOPT（“没装这个选件”）与 EW_HANDLE（“会话丢了”），
+    // 而这正是单靠日志送给远程 MQTT 消费者送不到的东西。
     //
-    // `code` is the CNC's status word, absent when the failure was not a CNC status
-    // (a malformed reply, a socket fault) — the consumer must not read a missing code
-    // as 0.
+    // `code` 是 CNC 的状态字，当失败**不是** CNC 状态（畸形回包、socket 故障）时它是
+    // 缺席的 —— 消费者不能把缺失的 code 读成 0。
     const errors = {};
     const read = async (key, fn) => {
         try { return await fn(); }
@@ -956,14 +934,14 @@ async function fnAll(focas, runModes, cncSeries, log) {
     const tlife   = await read('tool_life',          () => fnToolLife(focas, log));
     const tofs    = await read('tool_offsets',       () => fnToolOffsets(focas));
 
-    // ── tier-1/2 fields ──────────────────────────────────────────────────────
-    // These are in All Data because each one is a single cheap read, and each
-    // degrades to null on a series that does not have it.
+    // ── 一级/二级字段 ──────────────────────────────────────────────────────
+    // 它们进 All Data，是因为每一个都是单次轻量读取，且在没这个函数的系列上
+    // 各自降级成 null。
     //
-    // They are NOT free on an older machine: cnc_rdcncid and cnc_statinfo2 are
-    // 0i-D/F and 30i only, cnc_rdpm_item starts at 16i-B, and cnc_rdcommand is
-    // absent on 16i/18i/21i. On those each costs a round trip and returns EW_FUNC.
-    // A flow that polls a mixed fleet should use the individual functions instead.
+    // 在较旧的机器上它们**不是**免费的：cnc_rdcncid 和 cnc_statinfo2 仅 0i-D/F、30i，
+    // cnc_rdpm_item 从 16i-B 开始，而 cnc_rdcommand 在 16i/18i/21i 上不存在。
+    // 在那些机器上，各自花一次往返并回 EW_FUNC。要轮询混合机队的流程应该改用
+    // 单独的函数。
     const machineId = await read('machine_id',       () => fnMachineId(focas));
     const seqnum    = await read('sequence_number',  () => fnSequenceNumber(focas));
     const modal     = await read('modal_commands',   () => fnCommand(focas, 'modal'));
@@ -973,10 +951,10 @@ async function fnAll(focas, runModes, cncSeries, log) {
     const calendar  = await read('calendar',         () => fnCalendar(focas));
     const status2   = await read('machine_state_ext', () => fnStatusInfo2(focas, runModes));
 
-    // Runtime context. Both are static in practice and each is one round trip, so they
-    // belong in the snapshot: the platform reads this topic every 30 minutes anyway.
-    // They are kept separate from `controller` because `controller` is cnc_sysinfo,
-    // which says what the CNC is, while these say which machine it is bolted to.
+    // 运行环境信息。两者实际上都是静态的，各只需一次往返，所以应该放进快照：
+    // 平台反正 30 分钟读一次这个话题。它们与 `controller` 分开保留，因为
+    // `controller` 是 cnc_sysinfo，说的是这个 CNC 是什么，而这两个说的是它被
+    // 装在哪台机器上。
     const software  = await read('system_software',  () => fnSystemSoftware(focas));
     const pmcTitle  = await read('pmc_title',        () => fnPmcTitle(focas));
 
@@ -1003,20 +981,19 @@ async function fnAll(focas, runModes, cncSeries, log) {
         active_alarms:    alarms,
         alarm_status:     almstat,
         pmc_alarms:       pmcalm,
-        // Only the fields that actually failed. An empty object means every field was
-        // read — the same thing an all-clear `errors: {}` would say, without making a
-        // consumer test for absence.
+        // 只装真正失败的字段。空对象意味着每个字段都读到了 —— 这就是一个全清
+        // `errors: {}` 想表达的东西，而不需要消费者去测“是不是缺席”。
         errors,
     };
 }
 
-// Turn a reader's exception into the { code, name, error } a consumer can act on.
+// 把读取器的异常变成消费者能处理的 { code, name, error }。
 //
-// Readers throw plain Errors whose message is built by reqErr():
+// 读取器抛的是普通 Error，消息由 reqErr() 构建：
 //     "cnc_rdalmmsg: CNC returned EW_NOOPT (6)"
 //     "cnc_rdgrpinfo4: unexpected reply frame 0x2103"
-// The status word is therefore only recoverable from the text — which is why it is
-// parsed here, at the one place every failed field passes through.
+// 所以状态字只能从文本里恢复 —— 这就是为什么在“每个失败字段都会经过的”这唯一
+// 一个地方解析它。
 function describeReadError(e) {
     const message = String((e && e.message) || e || '');
     const m = /CNC returned (EW_[A-Z0-9_]+) \((-?\d+)\)/.exec(message);
@@ -1025,18 +1002,17 @@ function describeReadError(e) {
         : { error: message };
 }
 
-// ── Main dispatcher ───────────────────────────────────────────────────────────
-// `log(key, err)` receives the reason a field could not be read. For `all` the same
-// information is also on the payload as `errors`; a single-function read throws, so
-// its caller sees the error object directly.
+// ── 主调度 ──────────────────────────────────────────────────────────────
+// `log(key, err)` 收到字段读不出来的原因。对 `all` 来说，同样的信息也在载荷的
+// `errors` 里；单函数读会抛异常，所以调用方直接看到错误对象。
 async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}) {
     const focas    = new Focas(ip, port);
     const runModes = cnc_series === '15' ? RUN_MODES_15 : RUN_MODES_16;
 
     let result;
     try {
-        // Inside the try: a refused connect must still reach disconnect(), or the
-        // socket sits there holding one of the controller's session slots.
+        // 放在 try 里：被拒的连接也必须走到 disconnect()，否则 socket 就那么
+        // 待着，占着控制器的一个会话槽。
         await focas.connect();
         switch (fn) {
             case 'status_info':    result = await fnStatusInfo(focas, runModes);   break;
@@ -1070,8 +1046,8 @@ async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}
             case 'all':
             default:               result = await fnAll(focas, runModes, cnc_series, log); break;
         }
-        // Object-spreading a list-shaped result would turn it into {"0":..,"1":..},
-        // so alarm_messages keeps its array and gets the timestamp as a property.
+        // 对列表形状的结果做对象展开会把它变成 {"0":..,"1":..}，
+        // 所以 alarm_messages 保留数组，把时间戳作为属性挂上去。
         const timestamp = new Date().toISOString();
         result = Array.isArray(result)
             ? Object.assign(result, { timestamp })
@@ -1082,7 +1058,7 @@ async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}
     return result;
 }
 
-// ── Node-RED registration ─────────────────────────────────────────────────────
+// ── Node-RED 注册 ────────────────────────────────────────────────────
 module.exports = function(RED) {
 
     function FanucConfigNode(config) {
@@ -1103,23 +1079,22 @@ module.exports = function(RED) {
             return;
         }
 
-        // Polls are serialised per node. Every poll takes a FOCAS session and the
-        // controller allows only a handful of them at once, so two messages handled
-        // concurrently — an inject faster than a poll, or several nodes wired to one
-        // inject — would have the later ones refused. Queueing costs latency on a
-        // backed-up inject, but never drops a message and never opens a second session.
+        // 轮询在节点内串行化。每次轮询占一个 FOCAS 会话，而控制器一次只允许几个，
+        // 所以两条消息并发处理 —— 一次比轮询快的 inject，或多个节点接到一个 inject
+        // —— 会让后面的被拒绝。排队会在 inject 堆积时带来延迟，但从不丢消息，
+        // 也从不开启第二个会话。
         let queue = Promise.resolve();
 
         async function poll(msg, send, done) {
-            // Allow overriding function/subtype/params via msg
+            // 允许通过 msg 覆盖 function/subtype/params
             const fn      = msg.function  || config.fn      || 'all';
             const subtype = msg.subtype   || config.subtype || 'feedrate';
             const params  = msg.params    || config.params  || '';
 
-            // A field that could not be read becomes null in the payload; the reason
-            // goes to the Node-RED log instead. The payload carries no error channel,
-            // so this is the only place the cause survives — without it a null would
-            // be indistinguishable from "the controller said nothing".
+            // 读不出来的字段在载荷里变成 null，原因则进 Node-RED 日志。
+            // 这里的 log 是原因唯一的去处之一 —— 没有它，一个 null 就无法与
+            // “控制器什么都没说”区分开。
+            // （同一个原因也会写进 All Data 载荷的 `errors`；单函数读则直接抛异常。）
             const log = (key, err) => {
                 node.warn(`${fn}: ${key} could not be read — ${err && err.message || err}`);
             };
@@ -1139,8 +1114,8 @@ module.exports = function(RED) {
         }
 
         node.on('input', function(msg, send, done) {
-            // poll() reports through done() and does not reject, so the chain stays
-            // alive; the catch is only a guard against a fault outside its try.
+            // poll() 通过 done() 报告且不会 reject，所以调用链不会断；
+            // catch 只是防它 try 之外出故障的兵。
             queue = queue.then(() => poll(msg, send, done), () => poll(msg, send, done))
                          .catch(() => {});
         });

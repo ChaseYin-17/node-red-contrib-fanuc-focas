@@ -28,12 +28,21 @@ Usage:
     python tools/probe-layout-stub.py --target spmeter
     python tools/probe-layout-stub.py --target syssoft3
     python tools/probe-layout-stub.py --target rd2tlifedata
+    python tools/probe-layout-stub.py --target rdprgnum
 
 Result (2026-11-16, replayed against the DLL shipped in docs/):
     pmc_rdpmctitle   wire is 256 bytes, widths 32/32/32/4/2/32/16/32/32/32
                      (NOT the C struct's 48/48/48/8/4/48/32/48/48/48 = 380)
     cnc_rdsyssoft3   4-byte header + 12-byte records (matches the C struct)
     cnc_rd2tlifedata six widened longs = 24 bytes (NOT the C struct's 20)
+
+Result (2026-12-03, --target rdprgnum):
+    cnc_rdprgnum     request is `c1=1 c2=1 func=0x001c`, no arguments.
+                     The DLL fills its ODBPRO shorts from wire +2 and +6, i.e. the
+                     low halves of a long at +0 and a long at +4. Two layouts
+                     consume those 8 bytes equally well (widened longs, or
+                     dummy/data/dummy/mdata shorts), so this target pins the choice
+                     in focas.js rather than the wire. See readprognum().
 """
 
 import argparse
@@ -64,6 +73,9 @@ TARGETS = {
     'rd2tlifedata': (0x004d, 24),
     'spmeter':      (0x0040, 64),
     'svmeter':      (0x0056, 256),
+    # cnc_rdprgnum：focas.js 里唯一一个 opcode 背后没有任何采集记录的调用。
+    # 64 字节足够容纳任何 ODBPRO 变体；字段落在哪由 dump 直接看。
+    'rdprgnum':     (0x001c, 64),
 }
 
 
@@ -92,6 +104,17 @@ def make_answer(target_fn, target_len):
         out = []
         for s in subs:
             fn = struct.unpack('>H', s[4:6])[0] if len(s) >= 6 else -1
+            # rdprgnum 这个 target 真正要看的就是请求帧：它给出 opcode 和 c1/c2 组合，
+            # 而这正是本探针要钉下来的东西。其他 target 都是解回包，所以只给这一个
+            # 没有回包可读的 target 回显。
+            if target_fn == 0x001c and len(s) >= 6:
+                print('  request: c1=%d c2=%d func=0x%04x args=%s' % (
+                    struct.unpack('>H', s[0:2])[0], struct.unpack('>H', s[2:4])[0],
+                    fn,
+                    ' '.join('%d' % v for v in (
+                        struct.unpack('>i', s[6:10])[0], struct.unpack('>i', s[10:14])[0],
+                        struct.unpack('>i', s[14:18])[0], struct.unpack('>i', s[18:22])[0],
+                        struct.unpack('>i', s[22:26])[0])) if len(s) >= 26 else '-'))
             if   fn == 0x18:     data = STUB_SYSINFO
             elif fn == 0xa4:     data = struct.pack('>H', 2)        # say 2 spindles/axes
             elif fn == 0x8a:     data = b'S1\x00\x00S2\x00\x00'
@@ -227,6 +250,26 @@ def main():
         buf = ctypes.create_string_buffer(128)
         print('\ncnc_rd2tlifedata ->', fw.cnc_rd2tlifedata(h, 1, 0, buf))
         dump('cnc_rd2tlifedata', buf, 32)
+
+    elif args.target == 'rdprgnum':
+        # ODBPRO 按 SDK 声明的样子：dummy[2] | data | mdata。
+        # 这是 4 位版的 C 结构；8 位版是 dummy[2] | data(long) | mdata(long)。
+        class ODBPRO(ctypes.Structure):
+            _pack_ = 4
+            _fields_ = [('dummy0', ctypes.c_short), ('dummy1', ctypes.c_short),
+                        ('data', ctypes.c_short), ('mdata', ctypes.c_short)]
+        fw.cnc_rdprgnum.restype = ctypes.c_short
+        fw.cnc_rdprgnum.argtypes = [ctypes.c_ushort, ctypes.POINTER(ODBPRO)]
+        p = ODBPRO()
+        print('\ncnc_rdprgnum ->', fw.cnc_rdprgnum(h, ctypes.byref(p)))
+        print('  struct size %d, values as the SDK fields:' % ctypes.sizeof(ODBPRO))
+        print('    dummy=%d,%d data=%d mdata=%d'
+              % (p.dummy0, p.dummy1, p.data, p.mdata))
+        raw = ctypes.string_at(ctypes.byref(p), ctypes.sizeof(ODBPRO))
+        print('  struct bytes: %s' % ' '.join('%02x' % c for c in raw))
+        print('  The stub answered byte i with (i & 0xff), so a struct byte equal to')
+        print('  its own index came from that wire offset. A field whose bytes are not')
+        print('  consecutive is padded or reordered - read it off the dump above.')
 
     else:   # spmeter / svmeter
         class LOADELM(ctypes.Structure):

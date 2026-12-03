@@ -18,3 +18,8 @@ node_modules/
 # Python bytecode from tools/probe-dll-*.py
 __pycache__/
 *.pyc
+
+# Local-only agent scratch (AOCI cognition volumes, pi session files)
+.pi/
+.aoci/
+aoci*.txt

@@ -4,7 +4,7 @@
  *
  * Every fixture below is a byte string captured from the 31i at 10.192.232.189:8193
  * on 2026-11-13 (cnc_type 31, mt_type " M", series G40A, version 60.0, max_axis 32,
- * axes "05"). The captures and the reasoning behind each layout are in docs/notes.md;
+ * axes "05"). The captures and the reasoning behind each layout are in docs/PROJECT_NOTE.md;
  * the tools that produced them are tools/probe-tier12-layout.js,
  * tools/probe-tier12-verify.js and tools/probe-pmc-byteorder.js.
  *
@@ -336,8 +336,8 @@ const mk = () => {
     h('12 — the node exposes the new functions and degrades per field');
     const configNode = { host: '127.0.0.1', port: 8193, cnc_series: '16', label: () => 'stub' };
     let pollNode = null;
-    // node.warn() calls: the payload has no error channel, so a field that could not
-    // be read is reported there instead.
+    // node.warn() calls: the same reason also lands in `errors` on the payload, so a
+    // field that could not be read is reported in both places.
     const warnings = [];
     const RED = {
         nodes: {
@@ -470,6 +470,19 @@ const mk = () => {
         // statinfo2: sub1 starts at `aut` (11 shorts), sub2 is hdck/tmmode.
         0x0e2: () => reply('00 01 00 03 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'),
         0x0e1: () => reply('00 00 00 03'),
+        // ── software / PMC title ──────────────────────────────────────────────
+        // Both are read by All Data. They are answered as an *empty success* rather
+        // than a well-formed block: this section is about a series that lacks a
+        // function, and the two readers tolerate an empty reply ([] and a blank
+        // title). A malformed shape would throw and put its own name in `errors`,
+        // which would then hide the machine_id degradation being asserted here.
+        // cnc_rdsyssoft3: `read_num(i16) | all_num(i16)` then records. read_num 0 is
+        // the controller saying "no software entries", which the paging loop treats as
+        // the end and returns an empty list.
+        0x1b8: () => reply('00 00 00 00'),
+        // pmc_rdpmctitle: 246 bytes is the minimum the reader accepts (through the last
+        // field). All-zero is a blank title, which is what an unconfigured PMC has.
+        0x800b:() => reply('00'.repeat(246)),
     };
     Focas.prototype._reqSingle = async function (c1, c2, c3, ...args) {
         sent.push({ c1, c2, c3, args });
@@ -481,8 +494,15 @@ const mk = () => {
     r = await poll('all');
     check('machine_id is null when the series does not have it', r.machine_id === null,
           JSON.stringify(r.machine_id));
-    check('the payload carries no error channel', !('errors' in r), Object.keys(r).join(','));
-    check('the reason goes to the node log, not the payload',
+    // `errors` is additive and always present. This fixture set answers several
+    // functions with "no option"/"unsupported" on purpose, so the assertion is that
+    // machine_id is among them and its field is null — not that it is the only one.
+    check('errors is present and lists machine_id',
+          r.errors && 'machine_id' in r.errors, JSON.stringify(r.errors));
+    check('machine_id is null and the rest of the snapshot survived',
+          r.machine_id === null && r.sequence_number && r.sequence_number.sequence_number === 20,
+          JSON.stringify({ machine_id: r.machine_id, seq: r.sequence_number }));
+    check('the reason goes to the node log too',
           warnings.some(w => /machine_id/.test(w) && /EW_FUNC/.test(w)),
           JSON.stringify(warnings));
     check('the rest of the snapshot still populated: sequence_number 20',

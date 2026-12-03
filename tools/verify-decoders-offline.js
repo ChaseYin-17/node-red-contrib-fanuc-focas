@@ -2,14 +2,18 @@
 /**
  * tools/verify-decoders-offline.js — offline regression test for the wire decoders.
  *
- * Every fixture below is a byte string captured from a real controller on 2026-11-12
- * (the 31i at 10.192.233.166:8193, cnc_type 31, series G40A, max_axis 32, 5 servo axes
- * X Y Z B X2, 1 spindle S1). The captures are in docs/notes.md; the tools that produced
- * them are tools/probe-readonly-audit{,2,3}.js, tools/probe-param-types.js,
- * tools/probe-position-compare.js and tools/probe-dll-param.py.
+ * 下面大部分 fixture 是 2026-11-12 从真实控制器采集的字节串
+ * （31i，10.192.233.166:8193，cnc_type 31，series G40A，max_axis 32，5 个伺服轴
+ * X Y Z B X2，1 个主轴 S1）。采集记录在 docs/PROJECT_NOTE.md；产生它们的工具是
+ * tools/probe-readonly-audit{,2,3}.js、tools/probe-param-types.js、
+ * tools/probe-position-compare.js 和 tools/probe-dll-param.py。
  *
- * No controller is needed: `_reqSingle` is stubbed to answer from the fixtures, so the
- * real decoders in focas.js run against real bytes.
+ * 有两组是合成的，各自所在的小节里都写明了：
+ *   §11 的 5001 单位 fixture（没接触到 5001 是缩放值的机器），
+ *   §13 的 cnc_rdprgnum fixture（由 tools/probe-layout-stub.py 回放，不是采集）。
+ *
+ * 不需要控制器：`_reqSingle` 被替换成按 fixture 应答，所以 focas.js 里真实的解码器
+ * 跑的是真实字节。
  *
  * Usage: node tools/verify-decoders-offline.js
  */
@@ -286,6 +290,28 @@ const mk = () => {
     check('Series 15 decodes its own ODBST (aut 1, run 2)',
           r && r.aut === 1 && r.run === 2, JSON.stringify(r));
 
+    // 15/15i 的回包短于 20 字节时：旧代码只拦 < 0x0e，14 字节的回包会被读 +18，
+    // 抛出 ERR_OUT_OF_RANGE。那个异常不会被 All Data 降级成 null 字段，而是整轮抛出去。
+    script = [reply('00 01 00 00 00 02 00 00 00 01 00 00 00 00')];   // 14 字节
+    threw = null;
+    try { await f15.statinfo(); } catch (e) { threw = e.message; }
+    check('a 14-byte reply on Series 15 is null, not an out-of-range throw', threw === null,
+          threw === null ? 'returned null' : threw);
+    script = [reply('00 01 00 00 00 02 00 00 00 01 00 00 00 00 00 00 00 00')];   // 18 字节
+    threw = null;
+    try { r = await f15.statinfo(); } catch (e) { threw = e.message; }
+    check('an 18-byte reply (battery missing) is null too', threw === null && r === null,
+          threw === null ? JSON.stringify(r) : threw);
+
+    // 非 15 系列靠回包长度判断，不能靠 cnc_type 白名单：'32'、'35'、'PM'、'PH' 都不在旧名单里，
+    // 漏掉一个就静默报不出机床状态。用 "32"（不在旧名单）验证 14 字节能正常解码。
+    const f32 = mk();
+    f32.sysinfo = { cnctype: '32', maxaxis: 32, mttype: ' M', series: 'D0F1', version: '0001', axes: ' 3' };
+    script = [reply('00 01 00 03 00 01 00 00 00 00 00 00 00 00')];
+    r = await f32.statinfo();
+    check('cnc_type 32 (not in the old whitelist) still decodes the 14-byte block',
+          r && r.aut === 1 && r.run === 3, JSON.stringify(r));
+
     // ── 10. The node layer ───────────────────────────────────────────────────
     h('10 — the node reports the current axis count, not max_axis');
     const configNode = { host: '127.0.0.1', port: 8193, cnc_series: '16', label: () => 'stub' };
@@ -368,9 +394,10 @@ const mk = () => {
               reply('00 01 fb 73 00 0a 00 03' + '00 02 14 bb 00 0a 00 03')]; // range 0
     sent = [];
     r = await poll('tool_offsets');
-    // The first request is cnc_rdtofsinfo (no arguments); the four after it are the
-    // range reads, one per type.
-    const asked = sent.slice(1).map(s => s.args[2]);
+    // 按 opcode 过滤，不按位置。fnToolOffsets 还会为读单位多读一次参数 5001（0x8d），
+    // 实测请求顺序是 0xa 0x8 0x8 0x8 0x8 0x8d —— 5001 排在四个 range 读之后，
+    // 所以“最后四个请求”和时间顺序都不再等于 range 集合。
+    const asked = sent.filter(s => s.c3 === 0x08).map(s => s.args[2]);
     check('the node asks for range types 3,2,1,0 (the spec enum mapped onto the wire)',
           JSON.stringify(asked) === '[3,2,1,0]', JSON.stringify(asked));
     check('one entry per offset, each carrying all four types',
@@ -383,11 +410,56 @@ const mk = () => {
     check('offset 2 type 3 (tool length geometry) is 136.379',
           r.offsets[1].values[3].value === 136.379, JSON.stringify(r.offsets[1].values[3]));
 
-    // A machine without the option must surface EW_NOOPT, not an empty table.
+    // 没装刀具补偿选件的机器必须抛出 EW_NOOPT，而不是给一张空表。
     script = [{ len: 0, error: 6 }];
     threw = null;
     try { await mk().readtofsinfo(); } catch (e) { threw = e.message; }
     check('a missing tool-compensation option raises EW_NOOPT', /EW_NOOPT/.test(threw || ''), threw);
+
+    // 单位读取。PROJECT_NOTE.md 的一张表把 5001 归到 attribute 0，另一张归到 attribute 4，
+    // 所以两种回包都要测：整数带一个可读的 bit 0，缩放值没有，且绝不允许猜。
+    const tofsSkip = reply('00 00 00 02 00 00 00 00');
+    const typeRanges = reply('00 00 00 00 00 0a 00 03 00 00 00 00 00 0a 00 03');
+    const p5001reply = payload => reply('00 00 13 89 00 00 00 04' + payload);
+    script = [tofsSkip, typeRanges, typeRanges, typeRanges, typeRanges,
+              p5001reply('00 00 00 40 00 00 00 00')];        // 64，dec 0 -> bit 0 为 0
+    r = await poll('tool_offsets');
+    check('an integer 5001 with bit 0 clear reads mm',
+          r.unit === 'mm' && r.unit_source === 'parameter 5001 bit 0', JSON.stringify([r.unit, r.unit_source]));
+    script = [tofsSkip, typeRanges, typeRanges, typeRanges, typeRanges,
+              p5001reply('00 00 00 41 00 00 00 01')];        // 65 dec 1 -> 6.5, 无 bit 可取
+    r = await poll('tool_offsets');
+    check('a scaled 5001 leaves the unit unknown instead of guessing mm',
+          r.unit === '' && /dec 1/.test(r.unit_source), JSON.stringify([r.unit, r.unit_source]));
+    // 关键用例：prm 6500 / dec 2 解码后是 65（整数，&1 = 1），只看数值会把公制报成英寸。
+    // 这一行就是“只看整数”那版守卫生效不了的证据。
+    script = [tofsSkip, typeRanges, typeRanges, typeRanges, typeRanges,
+              p5001reply('00 00 19 64 00 00 00 02')];        // 6500 dec 2 -> 65，但 bit 不可读
+    r = await poll('tool_offsets');
+    check('a whole-number result from a scaled 5001 is still unknown (6500/dec2 -> 65)',
+          r.unit === '' && /dec 2/.test(r.unit_source), JSON.stringify([r.unit, r.unit_source]));
+    script = [tofsSkip, typeRanges, typeRanges, typeRanges, typeRanges];   // 5001 unanswered
+    r = await poll('tool_offsets');
+    check('an unreadable 5001 says why, and still offers no unit',
+          r.unit === '' && /unreadable/.test(r.unit_source), JSON.stringify([r.unit, r.unit_source]));
+
+    // ── 13. cnc_rdprgnum ─────────────────────────────────────────────────────
+    h('13 — cnc_rdprgnum reads two 4-byte numbers (the chosen layout, not the wire)');
+    // 没有在控制器上采集过（不可达）。这里是 focas.js 选定的布局：data(i32) | mdata(i32)。
+    // 本测试只是把“选了哪一版”钉住，防止以后被无意改掉；它并不证明线上数据就是这个形状
+    // （见 readprognum 的注释）。
+    //
+    // 取值必须大于 65535，否则这组测试形同虚设：200/400 在两种布局下解出来一模一样，
+    // 把 readprognum 改成 readUInt16BE(2)/(6) 整套测试照样全绿。
+    // 用 100000 / 123456：i32 读回 100000 / 123456，短整型读法则得到 34464 / 57920。
+    script = [reply('000186a00001e240')];
+    r = await mk().readprognum();
+    check('run 100000 / main 123456 (a short decode would give 34464 / 57920)',
+          r && r.run === 100000 && r.main === 123456, JSON.stringify(r));
+    // 不足 8 字节的回包不拆成半个读数，宁可给 null。
+    script = [reply('000000c8')];
+    r = await mk().readprognum();
+    check('a short reply is null, not half a reading', r === null, JSON.stringify(r));
 
     h(failures === 0 ? `PASS — ${'all'} decoder checks hold`
                      : `FAIL — ${failures} assertion(s) failed`);

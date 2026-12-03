@@ -16,7 +16,7 @@
  *     Adds cnc_rdexecprog (0x20). It is NOT in the default set: its spec page says the
  *     execution pointer moves to the next block under single-block operation, and that
  *     has not been disproved on a machine that could be watched. Do not pass this flag
- *     against a controller that is cutting. See docs/notes.md.
+ *     against a controller that is cutting. See docs/PROJECT_NOTE.md.
  */
 const { Focas } = require('../focas');
 
@@ -39,7 +39,7 @@ const FOCAS_ERRORS = {
 // name, c3, args, c1, c2 — c1/c2 default to 1/1, which every CNC function here uses
 // except the PMC ones. That pair is NOT a constant: pmc_rdalmmsg and pmc_rdpmcrng are
 // both 2/1, and sending 1/2 is answered EW_PATH (11) — a path error for a function with
-// no path argument. See docs/notes.md.
+// no path argument. See docs/PROJECT_NOTE.md.
 //
 // There is no row for cnc_rdaxisdata: the 64-bit library has no opcode of its own for
 // it. Captured with tools/probe-dll-opcode.py, cls=2 decomposes into 0xa4 + 0x89 +
@@ -68,7 +68,7 @@ const CASES = [
     ['cnc_rdsvmeter   (load current, A)', 0x56, [3],            1, 1, true],
     // data_num is sent as 0 — that is what the vendor library puts on the wire, and
     // the real count is rejected (0x89[5] on a 5-axis machine is EW_ATTRIB). See
-    // docs/notes.md.
+    // docs/PROJECT_NOTE.md.
     ['cnc_rdaxisname  (servo axis names)',0x89, [0],            1, 1, true],
     ['cnc_rdspdlname  (spindle names)',   0x8a, [0],            1, 1, true],
     ['cnc_rdaxisnum   (servo axcount)',   0xa4, [2],            1, 1, true],
@@ -82,7 +82,7 @@ const CASES = [
     // pattern: (number, number, 1000+type) reads one, (s, e, type) reads a range.
     // Captured with tools/probe-dll-tofs.py — the 0x2c/0x2d/0x2e that look adjacent to
     // the other Ncdata reads are other functions and answer the same bytes for every
-    // argument. See docs/notes.md.
+    // argument. See docs/PROJECT_NOTE.md.
     ['cnc_rdtofsinfo  (tool offsets)',    0x0a, [],             1, 1, true],
     ['cnc_rdtofs      (one offset)',      0x08, [1, 1, 1003],    1, 1, true],
     ['cnc_rdtofsr     (offset range)',    0x08, [1, 5, 0],       1, 1, true],
@@ -94,7 +94,7 @@ const CASES = [
     ['cnc_rdtlinfo    (tool life limits)',0x1c4, [],            1, 1, true],
 
     // ── tier-1/2 candidates: opcodes captured 2026-11-13 with
-    //    `python tools/probe-dll-opcode.py --stub --tier12` (see docs/notes.md) ──
+    //    `python tools/probe-dll-opcode.py --stub --tier12` (see docs/PROJECT_NOTE.md) ──
     //
     // None of these pauses CNC-side history sampling: their SpecE pages carry no
     // `stop sampling` / `cnc_stopophis` / `stop logging`. The functions that DO

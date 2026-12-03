@@ -189,7 +189,7 @@ def _pump(src, dst, direction):
 # every other function. Replies are synthesised, so nothing the library decodes from
 # them means anything; the DLL→CNC frames are the whole point. The values below are a
 # 31i, matching the machine the tool-life and alarm captures were taken on
-# (docs/notes.md).
+# (docs/PROJECT_NOTE.md).
 
 STUB_SYSINFO = struct.pack('>HH', 0, 32) + b'31' + b' M' + b'G11Z' + b'13.0' + b'03'
 
@@ -212,7 +212,7 @@ STUB_OPEN_BODY = bytes.fromhex(
 def _stub_frame(ftype, body):
     # The word at offset 4 is 1 in every request the library sends and 3 in every
     # reply a 31i gives — measured on 192.168.100.128, see the capture in
-    # docs/notes.md. This project's client ignores it, but the library reads it, so
+    # docs/PROJECT_NOTE.md. This project's client ignores it, but the library reads it, so
     # a stub that answers 1 is refused with EW_PROTOCOL (-17) before any request
     # worth capturing is sent.
     return b'\xa0\xa0\xa0\xa0' + struct.pack('>HHH', 3, ftype, len(body)) + body
@@ -531,7 +531,7 @@ def h(title):
 # <option> or <mode> section, so none of them interrupts the CNC's own history
 # recording. The functions that DO require cnc_stopophis (cnc_rdalmhistry*,
 # cnc_rdophistry*, cnc_rdalmhisno, cnc_rdophisno4, cnc_rdomhis*) are deliberately
-# absent — see docs/notes.md.
+# absent — see docs/PROJECT_NOTE.md.
 #
 # The argument values are chosen to be IDENTIFIABLE rather than meaningful, so the
 # request frame shows which slot carries what:
@@ -562,7 +562,7 @@ def tier12_sequence(fw, handle):
         print('    cncid = %s' % ' '.join('%08x' % (v & 0xffffffff) for v in cncid))
 
     # ── cnc_rdzofsinfo / cnc_rdzofs: work zero offsets ────────────────────────
-    # cnc_rdzofs is the one whose argument packing is NOT settled: docs/notes.md
+    # cnc_rdzofs is the one whose argument packing is NOT settled: docs/PROJECT_NOTE.md
     # records EW_ATTRIB for (number, axis, length) while the vendor library got
     # EW_OK on the same machine. The frame below is what settles it.
     use_no = ctypes.c_short(0)
@@ -653,7 +653,7 @@ def tier12_sequence(fw, handle):
     # ── cnc_rdexecprog: the block being executed ──────────────────────────────
     # Read twice: if the returned block number advances between two calls made
     # while the machine is idle, this function moves the execution pointer and
-    # must NOT be wired into the node. That is the check docs/notes.md asks for.
+    # must NOT be wired into the node. That is the check docs/PROJECT_NOTE.md asks for.
     #
     # SKIPPED UNDER --stub. The stub answers every unknown function with an empty
     # success, and this one's handler writes `*length` bytes into the caller's
@@ -686,7 +686,7 @@ def tier12_sequence(fw, handle):
 
     # ── pmc_rdpmcrng: PMC data window ─────────────────────────────────────────
     # adr_type 9 = D (data table), data_type 2 = word, D100..D103 = 2 words.
-    # The length is 8 + N*width, which is the form docs/notes.md records.
+    # The length is 8 + N*width, which is the form docs/PROJECT_NOTE.md records.
     for adr_type, data_type, s, e, length, label in [
         (9, 2, 100, 103, 12, 'D100 word x2'),
         (9, 0, 100, 100, 9,  'D100 byte'),
@@ -708,7 +708,7 @@ def tier12_sequence(fw, handle):
 # widened long, the way focas.js writes every argument) or as 01 02 (two packed
 # bytes) — exactly what has to be known before the frame can be reproduced by hand.
 # read_num stays small because the library clamps it to what the controller says it
-# can answer (11 against this stub, 10 on the machine captured in docs/notes.md), so
+# can answer (11 against this stub, 10 on the machine captured in docs/PROJECT_NOTE.md), so
 # a larger number here would be rewritten before it reached the wire.
 def stub_sequence(fw, handle):
     print('\n  Reply values below are synthesised by the stub and carry no meaning;')
@@ -847,7 +847,7 @@ def main():
     # ── TARGET: tool life (needs the CNC's tool-life-management option) ───────
     # Without the option all four answer EW_NOOPT (6). The request frame still
     # shows the opcode — that is what focas.js carries — but the response has no
-    # struct to decode. The wire layout is pinned (see docs/notes.md), so run this
+    # struct to decode. The wire layout is pinned (see docs/PROJECT_NOTE.md), so run this
     # on a controller WITH the option to compare the DLL's decode against it.
     h('TARGET — tool life (cnc_rdngrp / cnc_rdtlinfo / cnc_rdusegrpid / cnc_rdgrpinfo4)')
 
@@ -881,7 +881,7 @@ def main():
     # dispatcher — so they come off the capture below, exactly like the load meters and
     # the tool-life reads. This capture is what showed cnc_alarm and cnc_alarm2 to be the
     # same 0x1a request, and pmc_rdalmmsg's command pair to be 2/1 rather than 1/1 (see
-    # docs/notes.md). All three only read, so this is safe on a live machine.
+    # docs/PROJECT_NOTE.md). All three only read, so this is safe on a live machine.
     h('TARGET — alarm status (cnc_alarm / cnc_alarm2)')
 
     alm = ODBALM()

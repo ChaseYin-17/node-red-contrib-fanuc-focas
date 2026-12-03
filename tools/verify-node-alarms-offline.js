@@ -3,7 +3,7 @@
  * tools/verify-node-alarms-offline.js — offline regression test for the alarm fields.
  *
  * The three alarm reads cannot all be checked against a controller: both machines
- * captured while writing this (see docs/notes.md) had nothing pending, so `cnc_alarm2`
+ * captured while writing this (see docs/PROJECT_NOTE.md) had nothing pending, so `cnc_alarm2`
  * answered 0 and `pmc_rdalmmsg` answered `read_num=0` — the PMC record width is still
  * unmeasured. This stubs the Focas prototype and drives the real node code instead, so
  * the payload shape, the per-series bit labels, the PMC paging loop and the failure
@@ -75,13 +75,19 @@ const stubs = {
     statinfo2:           async () => ({ hdck: 0, tmmode: 0, aut: 1, run: 3, motion: 0,
                                         mstb: 0, emergency: 0, alarm: 0, edit: 0,
                                         warning: 0, o3dchk: 0, ext_opt: 0, restart: 0 }),
+    // Runtime context: added with the software/title reads. Without these two stubs a
+    // clean run reports two degraded fields, which is what this check exists to catch.
+    readsyssoft3:        async () => [],
+    readpmctitle:        async () => ({ mtb: '', machine: '', type: '', prgno: '',
+                                        prgvers: '', prgdraw: '', date: '', design: '',
+                                        written: '', remarks: '' }),
 };
 const applyStubs = () => Object.assign(Focas.prototype, stubs);
 applyStubs();
 
 // ── The node, hosted in a minimal Node-RED ────────────────────────────────────
-// `warnings` collects node.warn() calls: the payload has no error channel, so a field
-// that could not be read is reported there instead.
+// `warnings` collects node.warn() calls: the same reason is also on the payload under
+// `errors`, so a field that could not be read is reported in both places.
 const warnings = [];
 const configNode = { host: '127.0.0.1', port: 8193, cnc_series: '16', label: () => 'stub' };
 let pollNode = null;
@@ -116,8 +122,8 @@ const poll = (fn) => new Promise((resolve, reject) => {
     check('pmc_alarms is its own key',
           JSON.stringify(p.pmc_alarms) === JSON.stringify([{ message: 'ER30 Battery Alarm' }]),
           JSON.stringify(p.pmc_alarms));
-    check('the payload carries no error channel',
-          !('errors' in p), Object.keys(p).join(','));
+    check('errors is present and empty on a clean run',
+          p.errors && Object.keys(p.errors).length === 0, JSON.stringify(p.errors));
 
     h('CASE 2 — the bit labels come from the controller, not the configured series');
     // cnc_type 31 -> the 30i table: bit 1 is PW and bit 7 is SR. The 15i table would
@@ -179,10 +185,12 @@ const poll = (fn) => new Promise((resolve, reject) => {
     warnings.length = 0;
     p = await poll('all');
     check('alarm_status is null, not {}', p.alarm_status === null, JSON.stringify(p.alarm_status));
-    check('the reason goes to the node log, not the payload',
+    check('the reason goes to the node log too',
           warnings.some(w => /alarm_status/.test(w) && /EW_NOOPT/.test(w)),
           JSON.stringify(warnings));
-    check('the payload still carries no error channel', !('errors' in p), Object.keys(p).join(','));
+    check('errors names alarm_status and nothing else',
+          p.errors && Object.keys(p.errors).length === 1 && 'alarm_status' in p.errors,
+          JSON.stringify(p.errors));
     check('active_alarms is untouched by it', Array.isArray(p.active_alarms));
     check('pmc_alarms still came through',
           JSON.stringify(p.pmc_alarms) === JSON.stringify([{ message: 'ER01' }]),

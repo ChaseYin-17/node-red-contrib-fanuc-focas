@@ -33,7 +33,7 @@ The software/title/group-tool readers (`readsyssoft3`, `readpmctitle`, `read2tli
 the batched `readzofsall` have **no offline verifier yet** — their layouts were pinned with
 `tools/probe-layout-stub.py` and checked against the 31i, but nothing guards them without
 hardware. Adding them to `verify-decoders-offline.js` with the captured bytes is the obvious
-next step, and the fixture bytes are quoted in `docs/notes.md`.
+next step, and the fixture bytes are quoted in `docs/PROJECT_NOTE.md`.
 
 End-to-end checks against a real controller (first arg is the IP, defaults documented in each
 script's header):
@@ -69,6 +69,7 @@ python tools/probe-dll-tofs.py <ip> 8193      # argument order for the tool-offs
 python tools/probe-context-opcodes.py <ip>    # syssoft / pmctitle / rd2tlifedata opcodes
 python tools/probe-layout-stub.py --target pmctitle   # pin a field layout, no controller
 python tools/probe-layout-stub.py --target spmeter    # ... same for a load-meter stride
+python tools/probe-layout-stub.py --target rdprgnum   # ... and the request frame of a call that has no capture
 ```
 
 Every `probe-*` here is **read-only**: no write, reset, clear or mode change. Keep it that way —
@@ -92,7 +93,7 @@ Guessing one is not a harmless mistake — it silently reads some *other* functi
 returns `EW_FUNC`, and neither reply says which. This has already burned the project twice:
 the load meters silently reporting `null`, and `0x22` sitting labelled `cnc_alarm` in the probe
 tools when the real code is `0x1a`. When adding a function: capture first, then set the
-constant, and record the measurement in `docs/notes.md`.
+constant, and record the measurement in `docs/PROJECT_NOTE.md`.
 
 The wire layout is usually **not** the C struct either. The wire widens `short` fields to
 4-byte longs and drops "not used" padding fields (see `ODBALMMSG`/`ODBALM` in `focas.js`).
@@ -116,13 +117,18 @@ before trusting any new decoder.
 - `fanuc-focas.html` — the editor form and the in-editor help text. Logic is limited to
   showing/hiding form rows; payload documentation lives here *and* in `README.md`.
 - `tools/` — `probe-*` dump raw frames, `verify-*` assert. Offline ones need no hardware.
+- `docs/FOCAS_API_GUIDE.md` — the FOCAS API reference: connection, structures, per-series enums,
+  `EW_*`, function families, availability. States API facts only, records no project decisions.
+- `docs/NOTE.md` — pitfalls: every SDK warning plus the traps this integration fell into, each
+  tagged [API] or [GOTCHA] with the evidence path.
 - `docs/FANUC_Focas_API/` — the vendor SDK. **Gitignored, proprietary, must not be committed or
   redistributed.** It is the spec reference (`Document/SpecE/`) and the capture script's DLL
   source. The path has moved before; the script auto-detects it or takes `FOCAS_DLL_DIR`.
-- `docs/notes.md` — measured controller limits and deliberately deferred work. Read it before
+- `docs/PROJECT_NOTE.md` — measured controller limits and deliberately deferred work. Read it before
   touching decoders, timeouts or paging; append new measurements there rather than in `README.md`.
-  Note that `.gitignore` lists `docs/`, but `notes.md` is already tracked, so it still commits
-  while the SDK beside it does not.
+  Its companions are `docs/FOCAS_API_GUIDE.md` (the API reference) and `docs/NOTE.md` (pitfalls).
+  `.gitignore` excludes only `docs/FANUC_Focas_API/`, so these three files commit while the SDK
+  beside them does not.
 
 ## Protocol notes
 
@@ -180,7 +186,7 @@ alongside the new reader.
 Arrays keep the poll `timestamp` as a *property* (object-spreading a list would turn it into
 `{"0":…}`), so it is not visible in JSON — this is intentional and documented in `README.md`.
 Any change to a payload shape means updating `README.md`, `fanuc-focas.html`'s help block, and
-`docs/notes.md`'s notes if the wire is involved.
+`docs/PROJECT_NOTE.md`'s notes if the wire is involved.
 
 `fanuc-focas.js` throws at load time if `focas.js` is missing something it calls (currently
 `TOOL_GROUP_PAGE`, `readalarmstatus2`, `readpmcalarm`, `readtofsinfo`, `readtofs`,
@@ -195,7 +201,7 @@ must be updated together.
 pointer moves to the next block under single-block operation and that has not been disproved
 on a machine that could be watched. `cnc_rdopmsg3` (`0xd0`) answered the `cnc_sysinfo` block
 on every call regardless of its arguments — the signature of a wrong opcode — so it has no
-decoder. Both are written up in `docs/notes.md`; do not add either from the captured opcode
+decoder. Both are written up in `docs/PROJECT_NOTE.md`; do not add either from the captured opcode
 alone.
 
 ## Conventions

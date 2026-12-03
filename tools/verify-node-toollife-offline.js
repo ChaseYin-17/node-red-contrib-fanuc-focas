@@ -125,6 +125,13 @@ function stubPeripherals() {
                                                          motion: 0, mstb: 0, emergency: 0,
                                                          alarm: 0, edit: 0, warning: 0,
                                                          o3dchk: 0, ext_opt: 0, restart: 0 });
+    // Runtime context: added with the software/title reads. A clean All Data run must
+    // leave `errors` empty, so every All Data field needs a stub here.
+    Focas.prototype.readsyssoft3        = async () => [];
+    Focas.prototype.readpmctitle        = async () => ({ mtb: '', machine: '', type: '',
+                                                         prgno: '', prgvers: '', prgdraw: '',
+                                                         date: '', design: '', written: '',
+                                                         remarks: '' });
 }
 
 // ── Section 1: wire offsets ───────────────────────────────────────────────────
@@ -207,7 +214,7 @@ async function model() {
           'life unset -> remaining and usage null, never 0');
     check(tl.most_used_group === 4,
           `most_used_group = ${tl.most_used_group} (highest usage, not the 0% group 2)`);
-    check(!('errors' in tl), 'tool_life carries no error channel');
+    check(tl.errors === undefined, 'a per-function read carries no errors object (only All Data does)');
 
     h('2b — remaining falls back to life - counter, and prefers life_rest when set');
     modelStubs([
@@ -303,7 +310,7 @@ async function allData() {
           keys.indexOf('servo_load_current_amps') < keys.indexOf('spindle_load_percent'),
           `servo readings sit together: ${keys.join(', ')}`);
     check(p.feedrate_spindle && 'actual_feedrate_mm_min' in p.feedrate_spindle, 'feedrate_spindle kept');
-    check(!('errors' in p), 'All Data carries no error channel');
+    check(p.errors && Object.keys(p.errors).length === 0, 'All Data reports errors {} on a clean run');
     check(warnings.length === 0, `no field degraded (warnings: ${JSON.stringify(warnings)})`);
 }
 

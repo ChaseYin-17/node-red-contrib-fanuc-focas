@@ -1,10 +1,24 @@
-# Notes
+# Project notes — FOCAS integration record
 
-Working notes that do not belong in the user-facing documentation: limits measured on real
-controllers, and changes that were deliberately put off.
+The measured record of this repository's FOCAS integration: which opcodes were captured,
+what each response layout actually is on the wire, what is implemented, and what was
+deliberately left out.
 
-These are memos, not specifications. Every number was measured on the machine named next to
-it — re-measure before relying on it for a different controller.
+These are **memos, not specifications**. Every number was measured on the machine named
+next to it — re-measure before relying on it for a different controller. Where a layout is
+still open, the text says so; do not implement from a note that says "not measured".
+
+Companion documents:
+
+| Document | Holds |
+|---|---|
+| `FOCAS_API_GUIDE.md` | the FOCAS API itself — connection, structures, enums, `EW_*`, function families |
+| **`PROJECT_NOTE.md`** (this file) | what this repository measured, captured, implemented and left out |
+| `NOTE.md` | pitfalls: official warnings plus integration traps, each with its evidence |
+
+Everything below is read-only measurement or a decode decision. No write, reset, clear or
+mode-change call appears anywhere in this repository's probe set, and the few write
+functions the SDK offers are deliberately unimplemented (see *Tool offsets*).
 
 ---
 
@@ -424,7 +438,7 @@ form the controller answers. The count only bounds how many records are kept.
 `0x48` → 12 bytes `00 00 00 00 | 00 00 00 02 | 00 00 00 02` (next 0, use 2, slct 2).
 `0x4a` and `0x1c4` → the same 20 bytes `14 | 100 | 4 | 100000 | 99999999`, i.e. group count
 20, max_group 100, max_tool 4, max_minute 100000, max_cycle 99999999. `0x1c1` → 10 records
-of 28 bytes. All three match `docs/notes.md`'s earlier measurement, so the "wire drops the
+of 28 bytes. All three match the earlier measurement in this file, so the "wire drops the
 C `dummy`" reading is confirmed on a second machine.
 
 ### `cnc_rdalmmsg` — no alarm was pending, so the record layout is still open
@@ -1041,3 +1055,142 @@ C# collector, so the two agree. Measured `5001 = 64 (0x40)` → bit 0 clear → 
 
 Best effort: if the parameter cannot be read, `unit` is `""` and `unit_source` says why.
 A wrong unit is worse than an unknown one, so there is no `mm` default.
+
+The outcomes are distinct, because a consumer cannot otherwise tell them apart:
+
+| `unit` | `unit_source` |
+|---|---|
+| `mm` / `inch` | `parameter 5001 bit 0` |
+| `""` | `parameter 5001 unreadable: <the error>` |
+| `""` | `parameter 5001 read, value absent` |
+| `""` | `parameter 5001 read, dec <n> — bit 0 not readable` |
+| `""` | `parameter 5001 read, scaled value <v> — bit 0 not readable` |
+
+`unreadable` is a failure that produced no reply at all (transport or session). A
+controller *refusing* the parameter is not that: `readparam3` returns `null` rather than
+throwing, so a refusal and an empty reply both land on `value absent`. Neither string
+claims why the value is missing.
+
+The two `not readable` rows exist because the attribute this controller reports for 5001 is
+not settled: `cnc_rdparam3` returns the raw integer for attribute 0, but divides by `10^dec`
+for a `real` (attribute 4), and both tables in §*cnc_rdparam3* list 5001. Only `dec = 0`
+leaves bit 0 meaningful. Testing the decoded value for being an integer does not catch it:
+a `real` `6500` with `dec 2` decodes to the whole number `65`, whose bit 0 is 1, which would
+report a metric machine as `inch` under a `unit_source` claiming certainty. The decoder
+therefore carries `dec` on the record and the node refuses the bit whenever `dec` is non-zero;
+`tools/verify-decoders-offline.js` §11 checks all five rows, including the `6500/dec2` one.
+
+## `cnc_rdprgnum`: the opcode is settled, the wire layout is not
+
+`readprognum()` was the one call in `focas.js` whose opcode came in with the original
+pyfanuc port instead of from a capture, so it was probed on 2026-12-03 with
+`python tools/probe-layout-stub.py --target rdprgnum` (no controller; the bundled
+`Fwlib64.dll` against a byte-pattern stub). Two things came out of it:
+
+- **The request is `c1=1 c2=1 func=0x001c` with no arguments** — this target prints every
+  DLL→CNC frame (the other targets only decode a reply), so this is the library's own
+  traffic, not a guess.
+- **The reply is 8 bytes**, and the bundled 4-digit DLL fills its `ODBPRO` shorts from wire
+  **+2** and **+6**.
+
+That last measurement does **not** settle the layout the way the other stubs in this repo
+do. Two shapes consume those 8 bytes identically:
+
+```
+A   data(i32) | mdata(i32)                              <- what focas.js reads
+B   dummy(i16) | data(i16) | dummy(i16) | mdata(i16)    <- the C struct with dummy[0] kept
+```
+
+A 4-digit DLL writes its `short data` at +2 in either case, so a byte-pattern reply cannot
+separate them — the same trap the section above warns about, in the one place the stub
+cannot help. `focas.js` reads A because every other record in the file is the widened-long
+form (the C `dummy` is dropped and `short` becomes a 4-byte long), and because an 8-digit
+program number cannot fit in a short at all.
+
+**How to settle it, with one read on a machine:** poll Program Number on a controller whose
+running program is known, say `O0123`. Reading `123` means A; reading `8060928`
+(`123 << 16`) means B. If B turns out to be right, `readprognum()` needs
+`readUInt16BE(2)`/`readUInt16BE(6)`, and §3.3 of `FOCAS_API_GUIDE.md` has to be consulted
+for the 8-digit build. `tools/verify-decoders-offline.js` §13 pins layout A so the choice
+cannot change by accident — it is not evidence that A is the wire.
+
+
+---
+
+## How `focas.js` maps onto the API
+
+`focas.js` is a hand-rolled client for the FOCAS frame layer. Its shape, and why each part
+exists:
+
+- `encap(ftype, payload, fvers=1)` / `decap(data)` — frame building and parsing.
+- `_reqSingle(c1, c2, func, v1..v5, payload)` — one sub-request. Returns `{ len, data }`;
+  `{ len: 0, data, error }` on a non-zero status; `{ len: -1 }` on a malformed or unexpected
+  frame.
+- `_reqMulti(list)` — several sub-requests in one frame. Used by `readaxes()` only, to fetch
+  the position types in one round trip; every other multi-part read (`statinfo2`, the
+  tool-life block) is separate `_reqSingle` calls whose results the caller assembles.
+- `_recv()` — reads until `len(2)+10` bytes have arrived; **a timeout destroys the socket**,
+  because a partially consumed frame leaves the stream desynchronised and the socket would
+  then be unusable in a way that looks like a different bug.
+- `connect()` — open handshake; frame type `0x0103` is reported as *all sessions in use*,
+  never as a network fault.
+- `destroy()` / `disconnect()` — `disconnect` writes the close frame and **does not wait**
+  for the reply, then destroys the socket so no TIME_WAIT is left behind.
+
+Design consequences that follow from measured behaviour:
+
+1. **FOCAS is strictly sequential per socket.** One request in flight, one socket, and the
+   node serialises its own polls. Parallelising calls would interleave frame reads.
+2. **A field that fails degrades alone.** `EW_NOOPT`, `EW_PARAM`, a malformed reply — the
+   field becomes `null` and the reason lands in `errors`. The poll never aborts, because one
+   option this machine lacks is not a reason to lose the other 40 fields.
+3. **`EW_HANDLE` and `EW_SOCKET` invalidate the session.** They are reported as themselves
+   rather than as a generic failure, because a remote consumer has to tell "option not
+   fitted" (ignore) from "session lost" (reconnect).
+
+---
+
+## Adding a FOCAS function: the procedure
+
+Follow this order; skipping a step is how the mistakes recorded above happened.
+
+1. **Check availability** in `All/flist_All.xml` (or the function page's Available-CNC
+   table) for the series you are targeting. `X` means stop.
+2. **Read the XML page** — prototype, arguments, return codes, CNC option, CNC parameter,
+   CNC mode.
+3. **Capture the opcode and its `c1`/`c2`** from DLL traffic:
+   `python tools/probe-dll-opcode.py <ip> 8193` (or `--stub` with no controller).
+   Compare the printed `c1=… c2=… func=0x… args=…` line, never a hexdump.
+4. **Capture the response bytes** with a read-only probe against the machine, and/or pin the
+   layout with a byte-pattern stub: `python tools/probe-layout-stub.py --target <call>`.
+   One real sample is **not** enough — a shifted decode still looks plausible.
+5. **Record the measurement in this file** with the machine, date and tool.
+6. **Write the decoder** in `focas.js`, decode from the captured bytes, not from `Fwlib64.h`.
+7. **Add a fixture** to `tools/verify-decoders-offline.js` or
+   `tools/verify-tier12-offline.js`; a decoder with no offline fixture is unguarded.
+8. **Run all offline verifiers** — `node tools/verify-decoders-offline.js`,
+   `verify-tier12-offline.js`, `verify-node-toollife-offline.js`,
+   `verify-node-alarms-offline.js`. They need no controller.
+9. **If it becomes an `All Data` field**, add its stub to the offline node verifier as well —
+   `verify-node-toollife-offline.js` asserts that a clean `All Data` run logs no warnings, so
+   a new field with no stub fails the test.
+10. **Update `README.md` and `fanuc-focas.html`'s help block** together if the payload shape
+    changed.
+
+Every probe in `tools/` is **read-only** by design: no write, reset, clear or mode change.
+They are run against production machines — keep it that way.
+
+---
+
+## Why the SDK is not in the repository
+
+`docs/FANUC_Focas_API/` (79 MB) is proprietary FANUC material. It is `.gitignore`d, and
+`.gitignore` records why: 3512 SDK files were once committed in `0f5a6a7` and the history
+was rewritten on 2026-11-13 (`git filter-repo --invert-paths --path
+docs/FANUC_Focas_API`). **Do not remove those ignore lines**, and do not copy SDK text into
+committed files — paraphrase the fact, cite the location, and keep the measurement here.
+
+`README.TXT` in the SDK root and `Document/SpecE/FWLIB32.HTM` describe the licensing and the
+manual set; the operator's / connection manuals named there (B-63354EN, B-63644EN,
+B-64014EN, B-64414EN, …) are the real specification for machine parameters and options. This
+repository does not reproduce them.

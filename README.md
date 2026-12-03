@@ -160,7 +160,7 @@ so a single-spindle flow needs no change, while `spindle_load_percents` carries 
 > enum). `cnc_rdspmeter` was decoded with a 16-byte stride, which read record 0 correctly
 > and every later record out of the padding; on a single-spindle machine that only showed up
 > as an occasional implausible value (`584 %`). Fixed 2026-11-17 against the 31i at
-> `10.192.232.189` — see `docs/notes.md`.
+> `10.192.232.189` — see `docs/PROJECT_NOTE.md`.
 >
 > `cnc_rdspmeter`'s 64-byte reply carries the first record as the real value and the rest
 > as padding (the spindle label appears as ASCII, e.g. `G40A`), so the controller's spindle
@@ -179,7 +179,7 @@ It is the same FOCAS call the per-cent meter uses, with the load-current selecto
 are magnitudes — a regenerating axis reads positive in either. The controller reports the
 scale alongside the value (decimal 0 for per cent, 2 for Ampere) and the node applies it.
 `cnc_rdaxisdata`, the SDK call that also exposes this reading, has no opcode of its own;
-see `docs/notes.md` for how the vendor library reaches it.
+see `docs/PROJECT_NOTE.md` for how the vendor library reaches it.
 
 > The number of axes and spindles is read from the controller (`cnc_rdaxisnum`) rather than
 > assumed from the configured maximum, so the arrays are never padded out with unused axes.
@@ -340,7 +340,7 @@ plus the group the machine is currently working through.
 > The wire layout is *not* the SDK's C struct: fields are widened to 4-byte longs, `cnc_rdngrp`
 > and `cnc_rdtlinfo` return the same 20-byte block, and `cnc_rdusegrpid` returns only three
 > longs. The offsets were corrected against a controller with the option on; see
-> [`docs/notes.md`](docs/notes.md). `node tools/probe-toollife.js <ip>` dumps the raw payloads.
+> [`docs/PROJECT_NOTE.md`](docs/PROJECT_NOTE.md). `node tools/probe-toollife.js <ip>` dumps the raw payloads.
 >
 > Groups are read a page at a time: the controller refuses a single oversized
 > `cnc_rdgrpinfo4` (measured ceiling `num_to_read = 103`), so the node pages through with
@@ -348,8 +348,9 @@ plus the group the machine is currently working through.
 >
 > The limits and the group count are read with `cnc_rdtlinfo` / `cnc_rdngrp` /
 > `cnc_rdusegrpid`, and are **best effort**: if one fails the payload still comes back with
-> that part zeroed, and the reason is recorded under `tool_life.errors` (keyed by the call
-> that failed). Only `cnc_rdgrpinfo4` is required — without the option it is what raises
+> that part zeroed, and the reason goes to the Node-RED log only (`tool_life.readtlinfo`,
+> …) — not to the payload's `errors`, which is keyed by top-level field and this is already
+> `tool_life`. Only `cnc_rdgrpinfo4` is required — without the option it is what raises
 > `EW_NOOPT`.
 
 ### Tool offsets
@@ -395,8 +396,9 @@ every offset's value per type.
 > **`unit` / `unit_source` are new.** `unit` is `"mm"` or `"inch"`, read from parameter
 > 5001 bit 0 (input unit: 0 = metric, 1 = inch) — the same source the C# collector uses, so
 > the two agree. Without it a raw `129965` could not be shown as a length. When the
-> parameter cannot be read, `unit` is `""` and `unit_source` says why: an unknown unit is
-> better than a wrong one, so the node never defaults to `mm`.
+> parameter cannot be read — or comes back as a scaled (`real`) value, whose bit 0 is gone
+> — `unit` is `""` and `unit_source` says why: an unknown unit is better than a wrong one,
+> so the node never defaults to `mm`.
 >
 > The type numbers follow the spec's per-series enum, and the **label comes from the
 > controller's `mt_type`**: an M series has cutter radius / tool length, a T series has
@@ -551,7 +553,7 @@ cannot say (it reports what the *CNC* is, shared by every machine of that contro
 > Decoding with the header's widths reads the builder and model correctly and then shifts
 > everything after `prgvers` by two fields — the date comes back inside the designer name.
 > Pinned by answering a byte-pattern stub and reading the struct back, so every offset names
-> its source byte (see `docs/notes.md`).
+> its source byte (see `docs/PROJECT_NOTE.md`).
 >
 > The command pair is **2/1**, like the other PMC calls: 1/1 is answered `EW_PATH`.
 >
@@ -949,18 +951,18 @@ No additional npm dependencies — uses only Node.js built-ins (`net`, `Buffer`)
 - Wire behaviour is cross-checked against the FANUC FOCAS2 SDK (`docs/FANUC_Focas_API/`) — per-function specs in `Document/SpecE/Misc/`, status codes in `Document/SpecE/ERRCODE.HTM`.
 - The load-meter function codes and their record layout were read off the official library's own traffic: `tools/probe-dll-opcode.py` drives the 64-bit SDK over a local TCP proxy and decodes the frames the vendor DLL puts on the wire, while `tools/probe-funcsupport.js` prints the whole opcode support map for a controller without needing the DLL. Guessing an opcode is what made the load meters silently report `null` — see `tools/verify-node-load.js`.
 - Opcodes are **per-series**, not universal: `cnc_diagnoss` (0x30) answers `EW_FUNC` on a controller that does not implement it, and `cnc_rdparam3` uses a different code on 16i than on 30i/0i-D. Where a function is optional, the node reports the `EW_*` status instead of degrading to `null`.
-- **The wire is not the C struct, and the argument order is not the C signature.** `cnc_rdparam3` sends `(number, number, axis)` and answers 8-byte records with the attribute at +6; `cnc_rdprogdir` sends `(start, count, format)` and answers 72-byte records; `cnc_rdmacro`'s second argument is an end number. All of it was pinned against captured traffic on 2026-11-12 and is written up in [`docs/notes.md`](docs/notes.md). `node tools/verify-decoders-offline.js` guards every decoder with the captured bytes and needs no hardware.
+- **The wire is not the C struct, and the argument order is not the C signature.** `cnc_rdparam3` sends `(number, number, axis)` and answers 8-byte records with the attribute at +6; `cnc_rdprogdir` sends `(start, count, format)` and answers 72-byte records; `cnc_rdmacro`'s second argument is an end number. All of it was pinned against captured traffic on 2026-11-12 and is written up in [`docs/PROJECT_NOTE.md`](docs/PROJECT_NOTE.md). `node tools/verify-decoders-offline.js` guards every decoder with the captured bytes and needs no hardware.
 - **PMC calls use a different status table.** `ERRCODE.HTM` gives the PMC Data Window its own codes — `1` is `EW_NOPMC`, `3` is `EW_RANGE`, `4` is `EW_TYPE` — so a PMC failure is reported with the PMC name rather than the CNC one.
-- The tool-life function codes were read off the vendor library the same way — `0x48` `cnc_rdusegrpid`, `0x4a` `cnc_rdngrp`, `0x1c1` `cnc_rdgrpinfo4`, `0x1c4` `cnc_rdtlinfo`. The wire offsets were then pinned against a controller with the option on (see [`docs/notes.md`](docs/notes.md)). `tools/verify-node-toollife-offline.js` guards the decode, the record model and the paging loop with **no hardware** (36 checks); `tools/verify-node-toollife.js` checks it end to end against a real controller.
+- The tool-life function codes were read off the vendor library the same way — `0x48` `cnc_rdusegrpid`, `0x4a` `cnc_rdngrp`, `0x1c1` `cnc_rdgrpinfo4`, `0x1c4` `cnc_rdtlinfo`. The wire offsets were then pinned against a controller with the option on (see [`docs/PROJECT_NOTE.md`](docs/PROJECT_NOTE.md)). `tools/verify-node-toollife-offline.js` guards the decode, the record model and the paging loop with **no hardware** (36 checks); `tools/verify-node-toollife.js` checks it end to end against a real controller.
 - FOCAS errors are surfaced, not swallowed: a request that the CNC rejects raises (e.g. `cnc_rdalmmsg: CNC returned EW_ATTRIB (4)`). An empty array from `readalarmcode()` therefore means *no alarms*, nothing else.
-- Measured limits of the controllers this has been run against, and the changes deliberately put off for now, are kept in [`docs/notes.md`](docs/notes.md).
+- Measured limits of the controllers this has been run against, and the changes deliberately put off for now, are kept in [`docs/PROJECT_NOTE.md`](docs/PROJECT_NOTE.md).
 - **The tier-1/2 reads were captured the same way.** `python tools/probe-dll-opcode.py --stub --tier12` puts the vendor library's requests on the wire with no controller attached, which is how `cnc_rdcncid` = `0x0e8`, `cnc_rdcommand` = `0x97`, `cnc_gettimer` = `0x45` and `pmc_rdpmcrng` = `0x8001` (pair **2/1**) were read off. The response layouts were then pinned against the 31i at `10.192.232.189` with `tools/probe-tier12-layout.js`, `tools/probe-tier12-verify.js` and `tools/probe-pmc-byteorder.js`. `tools/verify-tier12-offline.js` guards every decoder with those captured bytes and needs no hardware; `tools/verify-node-tier12.js` checks the same reads end to end against a real controller.
 - **The context, PMC-title and group-tool reads were captured on 2026-11-16** with a local proxy driving `Fwlib64.dll` against the 31i at `10.192.232.189`, `cnc_rdtofsinfo` (`0x0a`) run first as a control so a wrong capture could not masquerade as a result:
   `cnc_rdsyssoft3` = `0x01b8` (pair 1/1, args `(s_id, read_num, …)`),
   `pmc_rdpmctitle` = `0x800b` (pair **2/1**),
   `cnc_rd2tlifedata` = `0x004d` (pair 1/1).
-  Each response layout was then pinned with a byte-pattern stub — the stub answers wire offset *i* with `i & 0xff` and the DLL's decoded struct is read back, so every field offset names its source byte instead of being inferred from one real sample. That is what showed `pmc_rdpmctitle` to be 256 bytes with 32-byte name fields (not the 380-byte C struct), and `cnc_rd2tlifedata` to be six widened longs rather than the C struct's two shorts plus four longs. Measurements are in [`docs/notes.md`](docs/notes.md).
-- **Two reads were deliberately left out.** `cnc_rdexecprog` (`0x20`) has its opcode captured but its spec page says the execution pointer moves to the next block under single-block operation, and that has not been disproved on a machine that could be watched — so it is not implemented. `cnc_rdopmsg3` (`0xd0`) answered the `cnc_sysinfo` block on every call regardless of its arguments, which is the signature of a wrong opcode, so it has no decoder either. Both are written up in [`docs/notes.md`](docs/notes.md).
+  Each response layout was then pinned with a byte-pattern stub — the stub answers wire offset *i* with `i & 0xff` and the DLL's decoded struct is read back, so every field offset names its source byte instead of being inferred from one real sample. That is what showed `pmc_rdpmctitle` to be 256 bytes with 32-byte name fields (not the 380-byte C struct), and `cnc_rd2tlifedata` to be six widened longs rather than the C struct's two shorts plus four longs. Measurements are in [`docs/PROJECT_NOTE.md`](docs/PROJECT_NOTE.md).
+- **Two reads were deliberately left out.** `cnc_rdexecprog` (`0x20`) has its opcode captured but its spec page says the execution pointer moves to the next block under single-block operation, and that has not been disproved on a machine that could be watched — so it is not implemented. `cnc_rdopmsg3` (`0xd0`) answered the `cnc_sysinfo` block on every call regardless of its arguments, which is the signature of a wrong opcode, so it has no decoder either. Both are written up in [`docs/PROJECT_NOTE.md`](docs/PROJECT_NOTE.md).
 
 ---
 
