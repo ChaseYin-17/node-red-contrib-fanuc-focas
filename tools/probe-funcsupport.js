@@ -63,7 +63,7 @@ const CASES = [
     ['cnc_rdactfeed   (readactfeed)',     0x24, [],             1, 1, true],
     ['cnc_rdactspdspeed(readspindlespeed)',0x25, [],            1, 1, true],
     ['cnc_rddynamic2  (readaxes)',        0x26, [4, -1, 0, 0],  1, 1, true],
-    ['cnc_rdspmeter   (spindle load, %)', 0x40, [0, -1],        1, 1, true],
+    ['cnc_rdspmeter   (spindle load, %)', 0x40, [4, -1],        1, 1, true],
     ['cnc_rdsvmeter   (servo load, %)',   0x56, [1],            1, 1, true],
     ['cnc_rdsvmeter   (load current, A)', 0x56, [3],            1, 1, true],
     // data_num is sent as 0 — that is what the vendor library puts on the wire, and
@@ -127,6 +127,8 @@ const CASES = [
     // cnc_rdspgear / cnc_rdspload / cnc_rdspmaxrpm are ALL 0x40 — the same opcode as
     // cnc_rdspmeter, selected by the first argument. 2 is the gear ratio; it is not in
     // cnc_rdspmeter's documented 0/1/-1 enum, so it is the one to watch here.
+    // Selector values captured from the vendor library on 2026-12-04: rdspload=0,
+    // rdspmaxrpm=1, rdspgear=2, rdspmeter(load)=4, rdspmeter(speed)=5.
     ['cnc_rdspgear     (spindle gear)',   0x40,  [2, -1],       1, 1, false],
     ['cnc_rdspload     (spindle load)',   0x40,  [0, -1],       1, 1, false],
     ['cnc_rdspmaxrpm   (spindle max rpm)',0x40,  [1, -1],       1, 1, false],

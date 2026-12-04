@@ -90,6 +90,26 @@ const mk = () => {
           r && r[5001] && r[5001].data[0] === 0.64,
           r && r[5001] ? `data[0]=${r[5001].data[0]}` : 'null');
 
+    // The fixture above cannot tell the two possible dec readings apart: its dec word is
+    // `00 00 00 02`, whose low half is also 2, so reading dec as an i32 at +4 and as an
+    // i16 at +6 both give 2 — which is exactly why this bug survived until a real `real`
+    // parameter with a non-zero value was read on 10.192.233.196 and 10.192.232.190.
+    //
+    // The bytes below are the real ones: param 1320 slot 0 on both 31i machines, 5 axes,
+    // `00 00 03 e8 | 00 0a | 00 03`. Only the i16-at-+6 reading yields 1000/10^3 = 1;
+    // an i32-at-+4 reading gives 655363 and 1000/10^655363 = 0.
+    const p1320 = '00 00 05 28 ff ff 00 04' + '00 00 03 e8 00 0a 00 03' +
+                  '00 00 03 e8 00 0a 00 03' + '00 00 03 e8 00 0a 00 03' +
+                  '05 f5 e0 ff 00 0a 00 03' + '00 00 03 e8 00 0a 00 03';
+    script = [reply(p1320)];
+    r = await mk().readparam3(-1, 1320);
+    check('1320 (attr 4, real) reads dec from the i16 at +6: 1000 / 10^3 = 1',
+          r && r[1320] && r[1320].data[0] === 1 && r[1320].dec === 3,
+          r && r[1320] ? `data[0]=${r[1320].data[0]} dec=${r[1320].dec}` : 'null');
+    check('1320 axis 4 (0x05f5e0ff) decodes to 99999.999 — a non-zero scaled value, not 0',
+          r && r[1320] && r[1320].data[3] === 99999.999,
+          r && r[1320] ? `data[3]=${r[1320].data[3]}` : 'null');
+
     // 1825, word with axis (attr 2): 6000 on every axis.
     const p1825 = '00 00 07 21 ff ff 00 02' + '00 00 17 70 00 0a 00 00' +
                   '00 00 17 70 00 0a 00 00';
@@ -143,12 +163,29 @@ const mk = () => {
 
     // A malformed frame must end the loop, not re-request forever. This is the bug:
     // the old test was `st.len < -1`, which is never true for len = -1.
+    // NOTE: `listprog` first asks for PROGDIR_PAGE_FAST (40) and, on a rejected page,
+    // drops to 19 and retries **once** per connection. So start this case from the
+    // safe page to keep the assertion about "one request" meaningful.
     sent = [];
     script = [{ len: -1 }];
-    r = await mk().listprog(1);
+    const f20 = mk(); f20._progPage = 19;
+    r = await f20.listprog(1);
     check('a malformed frame ends the loop after one request', sent.length === 1,
           `requests=${sent.length}`);
     check('...and reports null rather than an empty directory', r === null, String(r));
+    // A page the controller refuses (0x2103 lands here as len:-1) must fall back to the
+    // conservative page size and succeed, not be reported as "no programs".
+    sent = [];
+    const small = Buffer.concat(Array.from({ length: 3 }, (_, i) => rec(900 + i, 10, '()')));
+    script = [{ len: -1 }, reply(small.toString('hex'))];
+    const f40 = mk();
+    r = await f40.listprog(1);
+    check('a rejected page falls back to the safe page and still decodes',
+          r && Object.keys(r).length === 3 && sent.length === 2 &&
+          f40._progPage === 19,
+          `programs=${r ? Object.keys(r).length : 'null'} requests=${sent.length} page=${f40._progPage}`);
+    check('the fallback asks with the safe count on the second request',
+          sent[1].args[1] === 19, `count=${sent[1] && sent[1].args[1]}`);
 
     // A page that does not advance `start` must also end it. The first page moves
     // start from 1 to 2 (program 1 is the last one on it); the second page repeats
@@ -156,7 +193,8 @@ const mk = () => {
     sent = [];
     const stuck = Buffer.concat(Array.from({ length: 19 }, () => rec(1, 10, '()')));
     script = [reply(stuck.toString('hex')), reply(stuck.toString('hex'))];
-    r = await mk().listprog(1);
+    const fStuck = mk(); fStuck._progPage = 19;
+    r = await fStuck.listprog(1);
     check('a page that does not advance the cursor stops the loop (bounded, not spinning)',
           sent.length === 2, `requests=${sent.length}`);
 
@@ -347,15 +385,18 @@ const mk = () => {
     check('motion 2 reads "Dwelling", not "Moving"', r.motion === 'Dwelling', JSON.stringify(r.motion));
 
     // ── 11. Tool offsets ─────────────────────────────────────────────────────
-    h('11 — tool offsets: tofsinfo shorts, 8-byte records, and the type mapping');
-    // cnc_rdtofsinfo answered `00 00 00 63 00 02 00 00` on the 31i at 10.192.233.166.
-    // As four shorts that is ofs_type 0 (memory A) and use_no 99 — both values the
-    // spec's enum allows. As two longs it would be ofs_type 99, which the enum does
-    // not contain, so the shorts are the right reading.
+    h('11 — tool offsets: tofsinfo fields, 8-byte records, and the type mapping');
+    // cnc_rdtofsinfo answers 8 bytes: `00 00 | 00 63 | 00 02 | 00 00`.
+    // The fields are NOT the C struct's `ofs_type | use_no` at +0/+2: a byte-pattern
+    // stub (tools/probe-layout-stub.py --target rdtofsinfo) showed the DLL fills
+    // ofs_type from +4 and use_no from +2. So this fixture is use_no 99, ofs_type 2
+    // (memory C) — the values SDK and machine agree on for 10.192.233.196.
+    // Reading +0/+2 instead yields ofs_type 0 (memory A), a legal enum value, which is
+    // why the old decode was wrong without looking wrong.
     script = [reply('00 00 00 63 00 02 00 00')];
     r = await mk().readtofsinfo();
-    check('ofs_type 0 = memory A, use_no 99',
-          r.ofs_type === 0 && r.use_no === 99 && r.memory === 'memory A', JSON.stringify(r));
+    check('ofs_type from +4 (=2, memory C) and use_no from +2 (=99)',
+          r.ofs_type === 2 && r.use_no === 99 && r.memory === 'memory C', JSON.stringify(r));
 
     // cnc_rdtofs(1, type=3) answered one 8-byte record: 129907 at dec 3 = 129.907 mm.
     script = [reply('00 01 fb 73 00 0a 00 03')];

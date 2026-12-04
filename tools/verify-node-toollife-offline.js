@@ -102,7 +102,9 @@ function stubPeripherals() {
     Focas.prototype.readaxisnames       = async () => ['X', 'Y', 'Z'];
     Focas.prototype.readspindlenames    = async () => ['S'];
     // Tool offsets: the All Data field reads the table size then one range per type.
-    Focas.prototype.readtofsinfo        = async () => ({ ofs_type: 0, memory: 'memory A', use_no: 2 });
+    // 真实机器上 ofs_type 来自回包的 +4（见 verify-decoders-offline.js §11 与
+    // docs/PROJECT_NOTE.md）。这里用 2 = memory C，与三台 31i 实测一致。
+    Focas.prototype.readtofsinfo        = async () => ({ ofs_type: 2, memory: 'memory C', use_no: 2 });
     Focas.prototype.readtofsr           = async (s, e) => Array.from(
         { length: e - s + 1 }, (_, i) => ({ value: i + 1, raw: (i + 1) * 1000, dec: 3, unit: 10 }));
     Focas.prototype.tofsTypeName        = (t) => `type ${t}`;

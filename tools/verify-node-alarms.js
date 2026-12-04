@@ -106,11 +106,17 @@ function poll(msg) {
         // active_alarms must still be an ARRAY (read cleanly, found nothing is []). It
         // is not required to be non-empty: a controller with no alarm pending answers
         // [] and that is a correct result, not a failure of this case.
+        // `errors` is an **additive** field now: it is always present and lists the
+        // degraded keys. Asserting its absence (as this case used to) contradicts the
+        // payload contract, so the check is that the failure is recorded *there* and
+        // that the reason also reached the log.
+        const err = p.errors && p.errors.actual_feedrate_mm_min;
         const ok = p.feedrate_spindle.actual_feedrate_mm_min === null
-                && !('errors' in p)
+                && !!err
                 && warnings.some(w => /actual_feedrate_mm_min/.test(w))
                 && Array.isArray(p.active_alarms)
                 && p.machine_state !== null;
+        if (err) console.log('  errors entry =', JSON.stringify(err));
         console.log(ok ? '  ✔ degraded to null, reason logged, everything else intact'
                        : '  ✗ unexpected payload');
     } finally {

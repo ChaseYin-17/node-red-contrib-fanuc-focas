@@ -700,8 +700,8 @@ all — the library computes it.
 | call | what it actually sends | note |
 |---|---|---|
 | `cnc_rdalminfo`   | `0x23` | the same opcode as `cnc_rdalmmsg`; `withtext=0` is the "without message" form |
-| `cnc_rdspload`    | `0x40[0]` | the same opcode as `cnc_rdspmeter(type=0)` |
-| `cnc_rdspmaxrpm`  | `0x40[1]` | `cnc_rdspmeter(type=1)` |
+| `cnc_rdspload`    | `0x40[0]` | same opcode as `cnc_rdspmeter`, but **not** its `type=0` — that sends `0x40[4]` (captured 2026-12-04); its value lands in `ODBSPN.data[]`, a bare short, not `LOADELM` |
+| `cnc_rdspmaxrpm`  | `0x40[1]` | same opcode as `cnc_rdspmeter`, but **not** its `type=1` — that sends `0x40[5]` |
 | `cnc_rdspgear`    | `0x40[2]` | **not** in `cnc_rdspmeter`'s documented 0/1/-1 enum |
 
 `cnc_rdalminfo(type=0)` puts `(-1, 25, 0, 32, 0)` on the wire, which is exactly
@@ -1179,6 +1179,749 @@ Follow this order; skipping a step is how the mistakes recorded above happened.
 
 Every probe in `tools/` is **read-only** by design: no write, reset, clear or mode change.
 They are run against production machines — keep it that way.
+
+## Whole-API read-only verification on 10.192.233.196 (31i, DMG MORI NH DMU), 2026-12-04
+`node tools/verify-focas-api.js 10.192.233.196 8193` — **47 read-only requests, 61 assertions,
+0 fail**. This is the first pass that checks *values* rather than decoders: the offline
+verifiers replay captured bytes, and each `verify-node-*` script covers one area, so before
+this nothing asserted that a decoded number was plausible for the machine that produced it,
+nor that two independent calls agreed.
+
+Every request is a read (`cnc_sysinfo`, `statinfo`, `rdprgnum`, `rdprogdir`, `rdproginfo`,
+`rdaxisnum`, `rdaxisname`/`rdspdlname`, `rddynamic2`, `rdmacro`, `rdactf`, `rdacts`,
+`rdsvmeter`, `rdspmeter`, `rdtofsinfo`, `rdtofs`/`rdtofsr`, `rdtlinfo`, `rdngrp`, `rdusegrpid`,
+`rdgrpinfo4`, `rd2tlifedata`, `rdzofsinfo`, `rdzofs`, `rdseqnum`, `rdcommand`, `rdalmmsg`,
+`alarm`, `pmc_rdalmmsg`, `gettimer`, `statinfo2`, `rdblkcount`, `rdpm_item`, `pmc_rdpmcrng`,
+`rdsyssoft3`, `pmc_rdpmctitle`). One pass, 150 ms between requests, no retry. A socket
+timeout or malformed frame aborts the run instead of queueing more requests, because
+`focas.js` destroys the socket on timeout and every later request would fail for a reason
+unrelated to itself.
+
+Machine: `cnctype="31" series="G40A" version="50.0" mttype=" M" maxaxis=32` with **5 real
+axes** — so the oversized position blocks and the 32-record `ALL_AXIS` workpiece-offset
+reply are both exercised on the machine, not only in a fixture.
+
+Measurements this pass pinned, beyond what was already recorded:
+
+| Call | Wire facts confirmed on this machine |
+|---|---|
+| `cnc_rdtlinfo` (`0x1c4`) | `max_group=256 max_tool=4 max_minute=100000 max_cycle=99999999`. The last value is the field-wide **"unlimited"** high value, not a fault; a plausibility check that rejected it was wrong, not the decoder. The leading extra long (+4 offset) is applied correctly — reading at +0 would have shifted every limit. |
+| `cnc_rdgrpinfo4` (`0x1c1`) | 28-byte records, `grp_no` ascending from 1; group 1 reports `n_tool=1 count_value=13680 counter=5728 count_type=1` → 13 680 minutes life, 41.8 % used. Ten groups answered as one page, well under the 103-entry refusal point. |
+| `cnc_rd2tlifedata` (`0x004d`) | group 1 → `grp_no=1 use_no=1 tool_num=1 h_code=1 d_code=1 tool_info=1`. `grp_no` is only `1` because the record is read as six widened longs; the two-short reading gives `0`. |
+| `cnc_rdzofsinfo` (`0x0d`) | `use_no=307`. The node's `0..use_no-1` loop was confirmed right at its lower bound: offset **0** (the external zero) answers, so starting at 1 would silently drop it. |
+| `cnc_rdzofs` (`0x0b`) | the `ALL_AXIS` form replies **32 records (256 bytes)**, and the first equals the per-axis read of offset 1 (`raw=-299015 dec=3 → -299.015`). Cross-checked, not assumed. |
+| `cnc_rdtofs` / `cnc_rdtofsr` (`0x08`) | single form `(number,number,1000+type)` type 3 → `130.372`; range form `(1,5,0)` returns exactly 5 records with **no header** (a header would shift every offset), and its record 0 equals single type 3 — the documented `range 0 == single 3` mapping. A second single read (type 0) gave `-0.015`, so the value/dec pair is not a constant. |
+| `cnc_rdtofsinfo` (`0x0a`) | `ofs_type=0 use_no=99` → "memory A", 99 offsets. Only the 4-short reading yields an enum value the spec admits. |
+| `cnc_statinfo2` (`0xe2`+`0xe1`) | `hdck=0 tmmode=3`, and its seven shared shorts **byte-equal** to `cnc_statinfo` (`aut=1 run=3 motion=1 mstb=0 emergency=0 alarm=0 edit=0`). This is the check that catches the "sub1 starts at `hdck`" fault recorded above. |
+| `pmc_rdpmcrng` (`0x8001`) | `D100..D103` as bytes → `[34,5,3,20]`; the same range as two words rebuilds word 0 as `0x0522` from bytes 0/1, i.e. the byte layer is little-endian inside each word as recorded. `R0` answers too, so this is not a D-table quirk. |
+| `cnc_rdcommand` (`0x97`) | 14 modal records (`D8 E- F450 H9 L- M1-496 N20 O904 S3500 T17`, M2..M5 empty); every `present` flag recomputed from `flag & 0x0800` matched. Modal `F=450` while `cnc_rdactf` read `400` on the first pass and `450` on a second, i.e. **commanded vs actual** — they track each other while a block executes and diverge otherwise, so asserting equality would have been wrong (the smoke test now only reports the pair). Commanded set (`type=-2`) gave `X -12.310 / Y 0 / I 36.339 / J -5.059` with `dec_val=3`, the one place the `3` in the log came from. |
+| `pmc_rdpmctitle` (`0x800b`) | `mtb="DMG MORI CO., LTD." machine="NH DMU SERIES" type="F31iB PMC" prgno="1967" prgdraw="6L8119678A" date="2022.05.27"`. With the 48-byte header widths every field after `prgvers` would be two off; the 256-byte layout is the one that yields a date. |
+| `cnc_rdsyssoft3` (`0x01b8`) | 20 entries, ids ascending, first `0x0101`, all ≤ `0x0a18`, `G40A`/`50.0`. One page, so the paging loop beyond page 0 is still unexercised. |
+| `cnc_gettimer` (`0x45`) | 2026-12-04 09:11:02, and two seconds later on the second read. The unasked half carries stale bytes, so a value like `8269` appears in the wrong half if the two calls are merged; none did. |
+| `cnc_rdpm_item` (`0xbe`) | 80-byte records; on this machine all ten are **unset** (`name=null type=0 total=0 remain=0 stat=0`) — a legitimate result, and it is why the check accepts type 0 rather than demanding a populated item. |
+| `cnc_alarm` / `cnc_alarm2` (`0x1a`) | no alarm: `status=0 bits=[]`, `readalmmsg` → `[]`, `pmc_rdalmmsg` → `read_num=0 exist=-1`, agreeing with `statinfo.alarm=0`. **The alarm *content* layouts are still pinned only by fixtures.** |
+| `cnc_rdsvmeter` (`0x56`) | load and current both give 5 entries with a different `dec` per selector (0 for %, 2 for amps). |
+| `cnc_rddynamic2` (`0x26`) | ABS/REL/REF all exactly 5 values on a `maxaxis=32` machine: the oversize block is bounded by the real axis count and no undefined slot leaked through. |
+
+**One log oddity, explained by the spec, not a fault.** `tools/verify-focas-api.js` printed
+`dec = 65535` on a modal record. `cnc_rdcommand.xml` says `dec_val` is *the number of decimal
+places* and gives no field for "no value"; an address the block does not set (`E`, `L` here)
+carries `flag=0` (no bit 0x8000) with `cmd_val=0` and a stale `dec_val`. So `decodeCommand`'s
+rule — scale only when `dec` is 0..9, otherwise keep the raw value — is the right one, and the
+`present` flag is what distinguishes "no command" from "command is zero".
+
+**What this pass cannot show.** It ran while the machine was in `MEMory`/`STaRt`; alarm
+messages, an `EW_NOOPT` option, `cnc_rdcommand` on a 16/21i, and any paged `cnc_rdsyssoft3`
+path were unexercised. A decode that only fails under those conditions is still unguarded —
+the offline fixtures remain the guard for them, which is why both are run.
+
+## `cnc_rdparam3` real (attr 4) parameters: `dec` is the i16 at +6, not the i32 at +4
+Measured 2026-12-04 on **two** 31i machines — `10.192.233.196` (`G40A` `50.0`) and
+`10.192.232.190` (`G40A` `60.0`), both `maxaxis=32` with 5 real axes — by
+`node tools/verify-focas-api.js <ip> 8193`.
+
+The slot is the same 8-byte shape as `cnc_rdmacro` and the load meters:
+
+```
+value(i32) | format(i16) | dec(i16)
+```
+
+Param 1320, axis 1, on both machines: `00 00 03 e8 | 00 0a | 00 03` → `1000 / 10^3 = 1`.
+
+**The fault.** `parseParamBody` read `dec` as `chunk.readInt32BE(4)`, which spans the
+`format` and `dec` halves: `00 0a 00 03` = **655363**. Every real parameter then evaluated
+to `1000 / 10^655363 = 0` — not an error, not `null`, but **a plausible-looking zero**,
+which is the failure mode this project treats as the dangerous one.
+
+**Impact, measured on the node's own calls.** `All Data`, `Timers` and `Part Count` read
+6750–6758, 6711, 6712, all of which answer **attr 3** (2-word with axis) — unaffected.
+The blast radius is `Parameters` for any attr-4 number the flow asks for, plus
+`readLengthUnit()`'s 5001 read when a controller reports 5001 as attr 4 (neither machine
+does; both report attr 0). So the visible symptom was: **a real parameter read through
+`Parameters` always came back `0`**.
+
+**Why the fixtures did not catch it.** The only attr-4 fixture was param 5001,
+`00 00 00 40 | 00 00 00 02`. Its dec word's low half is also `2`, so the i32-at-+4 and
+i16-at-+6 readings agree — and 5001's true value is 0 on the machines where it was
+captured, so any wrong decode also looked right. `verify-decoders-offline.js` now carries
+the real 1320 bytes (`1000/dec3 → 1`, plus a `99999.999` row), which distinguishes the
+two readings; the same bytes were read on both machines before being committed as a fixture.
+
+**Second symptom, same misunderstanding.** `values.dec` was assigned inside the per-axis
+loop, so the *last* slot won. Slots past the real axis count carry leftover bytes, not a
+decimal count: on param 1320 the per-slot `dec` reads `3,3,3,3,3,0,0,…`, but a stale tail
+slot reported `20520` (196) and `10000` (190), and on 5001 `8269`. `readLengthUnit()` treats
+any non-zero `dec` as "bit 0 not readable", so a metric machine would have reported **no
+unit at all**. `dec` is now taken from the first slot only.
+
+| what | before | after |
+|---|---|---|
+| param 1320 axis 1 (`1000`, dec 3) | `0` | `1` |
+| param 1320 axis 4 (`99999999`, dec 3) | `0` | `99999.999` |
+| param 1420 axis 1 (`50000000`, dec 3) | `0` | `50000` |
+| `record.dec` for 1320 | `655360` / `665360` / `20520` / `10000` | `3` |
+| `record.dec` for 5001 (attr 0) | `8269` (stale slot) | absent, as it should be |
+
+Both machines: **59 read-only requests, 72 assertions, 0 failures** after the fix; the four
+offline verifiers also pass.
+
+## Spindle load meters: `0x40`'s first argument is a selector, not the C `type`
+Measured 2026-12-04 on the 31i `10.192.233.196`, by driving `Fwlib64.dll` through
+`tools/probe-dll-opcode.py`'s local proxy **and** reading the same machine with `focas.js`
+in the same second. Two independent facts, not one plausible sample.
+
+### What the vendor library actually sends
+
+```
+cnc_rdspmeter(type=0)  →  0x40  args=[4, -1]     spindle load meter (%)
+cnc_rdspmeter(type=1)  →  0x40  args=[5, -1]     spindle motor speed (rpm)
+cnc_rdspload()         →  0x40  args=[0, -1]     (same quantity as 4, different sample)
+cnc_rdspmaxrpm()       →  0x40  args=[1, -1]     maximum rpm, NOT the current one
+cnc_rdspgear()         →  0x40  args=[2, -1]     gear ratio
+```
+
+The reply is a 64-byte, `maxaxis`-sized block of 8-byte records
+`value(i32) | unit(i16) | dec(i16)`. Only the first `count` slots are valid.
+
+### The fault this replaced
+
+`focas.js` sent `args=[0, -1]` for "load" and `args=[1, -1]` for "motor speed", reading the
+C `type` enum straight onto the wire. Both selectors answer `EW_OK`, so neither looked wrong:
+
+| sel | what it really is | same second, this machine |
+|---|---|---|
+| 0 | spindle load, one sample | 148–162 %, varies per call — this is what `cnc_rdspload` uses |
+| 1 | **maximum** rpm | **4096** constant; tracks parameter 3736 (4095 → 4096 when the limit changed) |
+| 3 | commanded speed | 3500, equals the modal `S` word |
+| 4 | **always 0** | the library sends this for `cnc_rdspmeter(type=0)`; a second DLL call through the same proxy read `cnc_rdspload` (sel 0) at 62 while `cnc_rdspmeter(type=0)` read 0 |
+| 5 | actual motor speed | 2500, **equals `cnc_rdacts`** (2500) |
+
+So `readspmeter(1)` — the "spindle motor speed" reader — was reporting the machine's
+**rpm ceiling**, not its speed. On a spindle turning at 2500 rpm it returned 4096, and that
+number never moved when the speed did.
+
+**The library's own selector for `type=0` is the one that does not work here.** `sel 4` is
+identically 0 on this machine while `sel 0` carries the live load, so following the vendor
+traffic for that half of the call would have shipped a field that reads zero forever. Load
+comes from `sel 0`, speed from `sel 5`; both were then cross-checked against independent
+calls (`cnc_rdacts`, the modal `S` word) before being written down. The mapping in `focas.js`
+is therefore `0 → sel 0` and `1 → sel 5`, which is *not* the library's own mapping.
+
+The confirming cross-check is `cnc_rdacts` (`0x25`), an entirely different function: at the
+moment `sel5` read 2500 and `sel3` read 3500, `cnc_rdacts` read 2500 and the modal `S` word
+read 3500. A wrong selector cannot produce that agreement by accident.
+
+### `cnc_rdspdlname`: `0` is not the same as `ALL_SPINDLES`
+
+The vendor library sends `args=[-1]` for `cnc_rdspdlname` (`0x8a`), not `0`:
+
+| `data_num` | reply length | meaning |
+|---|---|---|
+| `0` | **4 bytes** | one name |
+| `-1` | **20 bytes** | every spindle name |
+| `1` | 4 bytes | one name |
+| `2` | `EW_ATTRIB (4)` | rejected |
+
+`0x89` (`cnc_rdaxisname`) is the opposite — the library sends `0` there and `0` returns all
+names. The two calls need **different** values, which is exactly the kind of "the pair is
+per-function" trap this project already recorded for `c1`/`c2`.
+
+### Fixed
+
+| file | change |
+|---|---|
+| `focas.js` | `SPMETER_SELECTOR` maps the public `type` 0 → selector 0 (load), 1 → selector 5 (speed); `readspindlenames` sends `ALL_SPINDLES (-1)` |
+| `focas.js` | the measured selector table is now a comment above `LOADELM_STRIDE` |
+
+Offline verifiers pass (4/4) and `tools/verify-focas-api.js` passes 73 assertions on this
+machine. `readspmeter(1)` now returns 4000 on a spindle turning at 4000 rpm while `sel1`
+reports 4681 (the ceiling) — the two are distinguishable, which they were not before, and the
+API verifier asserts that `readspmeter(1)` equals `cnc_rdacts` and that `sel1` does not.
+
+### Cross-machine confirmation, 2026-12-04
+
+`node tools/verify-load.js <ip> 8193` on three controllers. Each run is one connection,
+150 ms between requests, every request a read.
+
+| machine | type | spindle | sel1 (ceiling) | sel5 (actual) | `cnc_rdacts` | verdict |
+|---|---|---|---|---|---|---|
+| `10.192.233.196` | 31i `G40A/50.0`, M | 1 | 4681 | 4000 | 4000 | PASS |
+| `10.192.232.190` | 31i `G40A/60.0`, M | 1 | 2690 | 2299 | 2300 | PASS |
+| `10.192.233.93`  | 31i `G413/70.0`, TT (2 spindles) | 2 | 1097 | 336 | 335 | PASS |
+
+So the `sel5 = cnc_rdacts` identity holds on three machines whose ceilings (1097 / 2690 /
+4681) differ from their speeds. On none of them does `sel1` track the running spindle — it
+is the ceiling on all three, which is exactly the number the old code reported as "motor
+speed".
+
+**What the TT machine added.** `10.192.233.93` is `G413/70.0`, `mt_type="TT"`, with **two
+spindles**, and it behaves differently in five ways that the single-spindle M machines
+cannot show:
+
+1. **Spindle slot is not spindle number 1.** `readspmeter(1)` returned `[344, 0]` and
+   `cnc_rdacts` returned `341` — the running spindle was **slot 1**, not slot 0. The reader
+   returns one record per spindle in spindle order, so a caller must match a spindle by
+   position, not assume index 0 is the one turning.
+2. **Load legitimately exceeds 100 %.** `readspmeter(0)` read `588` while cutting. A
+   `<= 400` plausibility bound (written from the single-spindle machines) would have
+   failed here; the meter's own range, not a percentage, is the bound.
+3. **The undefined tail slots are visible.** `0x56` always replies with `maxaxis` (32)
+   slots of 8 bytes and only the first `axes` are real. On `.93` the tail's `+6` word read
+   `8276` and `7` — the same leftover-content phenomenon already recorded for
+   `cnc_rdparam3`. A decoder that scanned `data.length` instead of the axis count would
+   divide by `10^8276`.
+
+4. **The tool-offset range/single type mapping does not hold.** On the M machines
+   `range type 0` equals `single type 3` (both 130.372). On this TT machine `range type 3`
+   carries the Z geometry value (`-211.543`) which is what `single type 3` returns, while
+   `range type 0` returns 0. `focas.js` labels types through `tofsTypeName()`, which already
+   switches on `mt_type`, but the *range*→single mapping is a separate table and is not
+   adjusted — recorded here, asserted only on M machines.
+5. **`cnc_rdtlinfo` / `cnc_rdngrp` / `cnc_rdusegrpid` / `cnc_rdgrpinfo4` /
+   `cnc_rd2tlifedata` all answer `EW_NOOPT (6)`.** This machine has no tool-life
+   management option. That is the "option not fitted" path the payload contract was built
+   for — and the first time any of it was exercised on real hardware, since the other two
+   machines have the option.
+
+**What an idle machine cannot prove.** On one run `10.192.233.196` was stopped: speed,
+feed and every selector were 0. Selector identity is undecidable there, so
+`verify-load.js` reports `INCONCLUSIVE` rather than `PASS` or `FAIL`, and re-running while
+the spindle turned gave `sel1=4681` / `sel5=4000` / `cnc_rdacts=4000`.
+
+### Re-checked against the SDK itself, 2026-12-04
+
+`focas.js` was compared against `Fwlib64.dll` calling **the same machine in the same
+second**, on all three 31i controllers. One correction to the scaffolding matters: `ODBSPLOAD`
+holds **two** `LOADELM` (`spload` then `spspeed`), so `cnc_rdspmeter(type=1)` writes into
+`spspeed`, not `spload`. Reading only one `LOADELM` makes every `type=1` result look like 0 —
+that mistake was made here first and produced a false "the SDK returns 0" conclusion.
+
+| quantity | SDK call | selector on the wire | SDK value | `focas.js` | verdict |
+|---|---|---|---|---|---|
+| servo load % | `cnc_rdsvmeter` | `0x56[1]` | `22, 32, 12, 0, 20` | `0x56[1]` → abs → `14, 34, 12, 0, 25` | same call, same |abs| rule |
+| servo amps | (`0x56[3]`) | `0x56[3]` | dec 2 | dec 2 | identical |
+| spindle speed | `cnc_rdspmeter(type=1)` | **`0x40[5]`** | `spspeed = 2799`, `unit = 1` | `readspmeter(1)` → `0x40[5]` = `2799` | **identical** |
+| spindle load | `cnc_rdspmeter(type=0)` | **`0x40[4]`** | `spload = 0` | `readspmeter(0)` → `0x40[0]` = `164` | **different call** |
+| spindle load | `cnc_rdspload` | `0x40[0]` | `data0 = 171` | `readspmeter(0)` → `0x40[0]` = `164` | same call |
+
+**The two load sources are not the same on `10.192.233.196`.**
+`cnc_rdspmeter(type=0)` sends `0x40[4]` and that selector is identically 0 on this machine,
+while `cnc_rdspload` sends `0x40[0]` and gets a live percentage. `focas.js` takes the load
+from `0x40[0]`, so `readspmeter(0)` reports a real number where the SDK's
+`cnc_rdspmeter(type=0)` would report 0. On `10.192.232.190` both read the load (SDK `3`,
+wire `101`), and on `10.192.233.93` both read 0 because the machine was idle.
+
+That is a deliberate, documented divergence rather than an accident: the public `type`
+still means "0 = load, 1 = speed" as the spec says, but the wire selector is chosen per
+quantity from what actually carries data on these machines.
+
+**`unit` is not on the wire.** `cnc_rdsvmeter.xml` says `unit` is "Always 0 (=%)", and the
+SDK reports `unit = 0` for the servo meter and `unit = 1` for motor speed — yet the byte at
+`+4` of every record is `00 0a` on every machine and at both `.96's` servo/current selectors.
+So the field the wire carries is not the C `unit`, and `focas.js` leaving it as the raw `10`
+without interpreting it is correct. `readspmeter()` takes the magnitude of every value, which
+matches what the SDK does: the raw wire was `[-100, -51]` where the SDK reported `[51, 44]`.
+
+### The load selector was reverted to the SDK's own, 2026-12-04
+
+The previous revision mapped `readspmeter(0)` (logical `type=0`, spindle load) onto
+`0x40[0]` because `cnc_rdspload` uses that selector and it returns a moving number, while
+`0x40[4]` — the selector `cnc_rdspmeter(type=0)` actually sends — is identically 0 on this
+31i. That substitution is now **reverted**: `type=0` sends `0x40[4]`, the SDK's selector.
+
+Why. A value that moves is not the same as a value whose meaning is known, and `0x40[0]`
+failed every sanity check for a spindle load:
+
+| observation | `0x40[0]` |
+|---|---|
+| stable cut, 2500 rpm, 300 mm/min, feed constant | swings **123..167** between samples |
+| spindle turning, **`feed=0`, not cutting** | still **~153** |
+| idle spindle (`10.192.233.93`, 0 rpm) | 0 |
+| relation to the servo load meters | none — servo X/Y/Z stayed 12..62 % throughout |
+| what the SDK returns for `cnc_rdspmeter(type=0)`, same second | **`spload = 0`** |
+| what `cnc_rdspload` returns | 171 — but that lands in `ODBSPN.data[]`, a bare `short`, **not** `ODBSPN`'s `LOADELM` with `dec`/`unit` |
+
+So `0x40[0]` is `cnc_rdspload`'s number, not `LOADELM`'s, and 150 % at an idle spindle is
+not a load. Reporting `0` because that is what the controller answers for the load selector
+is the honest result; reporting a swinging, unclamped number as "spindle load %" is the
+"plausible number from an unidentified source" failure this project keeps being bitten by.
+
+`readspmeter(1)` (speed) is unaffected and still verified: selector 5, equal to `cnc_rdacts`
+on all three machines.
+
+**Consequence for the payload.** `spindle_load_percent` / `spindle_load_percents` on these
+31i machines now read `0`. `README.md` and `fanuc-focas.html` say so, and the API verifier
+asserts the *shape* (one record per spindle) instead of a plausible magnitude, with the
+controller's answer printed beside it.
+
+**Provenance correction.** The earlier table in this file said `cnc_rdspload = 0x40[0]` and
+`cnc_rdspmaxrpm = 0x40[1]`, which is right, but it also implied `cnc_rdspmeter(type=0)` was
+that same call. It is not: `cnc_rdspmeter` sends `4` for load and `5` for speed, captured
+from `Fwlib64.dll` on 2026-12-04 on all three machines.
+
+## Axes Data vs the SDK, quantity by quantity, 2026-12-04
+
+`node tools/verify-axes-vs-sdk.js <ip> 8193` — takes a `Fwlib64.dll` snapshot and then the
+node's own read, and compares all nine sub-types. Three 31i: `.196`, `.190`, `.93`. All PASS.
+
+| node sub-type | SDK call | verdict |
+|---|---|---|
+| `feedrate` | `cnc_rdspeed(-1).actf` (`SPEEDELM`, unit 0 = mm/min) | equal |
+| `spindle_speed` | `cnc_rdspeed(-1).acts` (unit 2 = rpm) | equal |
+| `servo_load` | `cnc_rdsvmeter` (`ODBSVLOAD`) | per-axis equal to the SDK's magnitude |
+| `servo_current` | no separate call — `cnc_rdaxisdata(cls=2,type=2)` decomposes to `0x56[3]`, the same selector the node uses | shape and magnitude only |
+| `spindle_load` | `cnc_rdspmeter(-1).spload` | equal (both `0` on these machines — see above) |
+| `abs_pos` | `cnc_rdposition(-1).abs` | per-axis equal |
+| `machine_pos` | `.mach` | per-axis equal |
+| `rel_pos` | `.rel` | per-axis equal |
+| `dist_to_go` | `.dist` | shape only — by definition it changes with every move |
+
+**Two facts this pinned, both of which change how a test must be written.**
+
+1. **`cnc_rdposition(-1)` returns all four position families in one call; the node sends four
+   separate `0x26` sub-requests.** So SDK and node read the machine at different instants.
+   Measured on `.190`: one SDK round trip is **40 ms** and the X axis moves **0.165 mm** at
+   600 mm/min; the node's four sub-requests plus the SDK snapshot span about 0.3 s, so the
+   two readings legitimately differ by up to ~3 mm. A `±0.01` comparison against a moving
+   machine fails on timing, not on decoding — that is what the first run of this test
+   reported, wrongly. The script now scales the tolerance by `feed × 0.3 s`.
+2. **`dist_to_go` cannot be compared across time at all** — it is "how far is left", so every
+   step recomputes it. The first version compared it per axis and "failed" by 4 mm for exactly
+   that reason.
+
+**Units the SDK reports on these machines.** `POSELM.unit` is `0` (mm) for X/Y/Z and `2`
+   (degree) for B — the node carries no unit for positions, so this is a decode fact worth
+   recording rather than a defect. Axis names from `POSELM.name` are `X Y Z B X`, i.e. the
+   5th axis is named `X` again (`X2` in `cnc_rdaxisname`), which is a CNC-side naming
+   question, not a wire one.
+
+## Tool Life / Tool Offsets vs the SDK, 2026-12-04
+
+`node tools/verify-tool-vs-sdk.js <ip> 8193` — SDK snapshot via `Fwlib64.dll` (`cnc_rdtlinfo`,
+`cnc_rdngrp`, `cnc_rdusegrpid`, `cnc_rdgrpinfo4`, `cnc_rd2tlifedata`, `cnc_rdtofsinfo`,
+`cnc_rdtofs`), then the node's own `tool_life` / `tool_offsets` payload, field by field.
+Three 31i: `.196`, `.190` pass; `.93` passes with one skip (no tool-life option).
+
+### Two real faults this found
+
+**(1) `cnc_rdtofsinfo`: the fields are at `+2` and `+4`, not `+0` and `+2`.**
+
+The C `ODBTLINF` is two shorts, but the wire answer is **8 bytes** and neither field is
+where the struct says. Pinned with the byte-pattern stub
+(`python tools/probe-layout-stub.py --target rdtofsinfo`): answering wire byte *i* with
+`(i & 0xff)` made the DLL fill `ofs_type = 0x0405`, `use_no = 0x0203` — i.e. **`ofs_type`
+comes from +4, `use_no` from +2**, with +0 and +6 unused.
+
+The old decoder read `+0`/`+2`. On the real reply `00 00 | 00 63 | 00 02 | 00 00` that
+gives `ofs_type = 0` (**memory A**) when the machine is memory **C** (`ofs_type = 2`) —
+and 0 is a legal enum value, so the wrong answer looked like a right one. The SDK and the
+machine disagreed with the node on all three controllers until this was fixed. The
+`-----` case is worse than a cosmetic label: `readLengthUnit` and any consumer that keys
+off "memory A/B/C" was reading the wrong table class.
+
+**(2) The tool-offset range→single type mapping is per `mt_type`, and the T table is not a
+mirror of the M table.**
+
+`fnToolOffsets` reads the table with `cnc_rdtofsr` (one range call per type instead of 99
+single calls) and needs the range selector that carries each spec-enum type. The M table
+`{0:3, 1:2, 2:1, 3:0}` was hard-coded. Measured on the TT machine `10.192.233.93`
+(`mt_type="TT"`) by comparing each `cnc_rdtofs(1, type=t)` against every range selector:
+
+| spec type | single value | equals range |
+|---|---|---|
+| 0 (X wear) | -700 | **5** |
+| 1 (X geometry) | -390600 | **1** |
+| 2 (Z wear) | 250 | **7** |
+| 3 (Z geometry) | -211543 | **3** |
+
+So on a T machine the four types land on `{0:5, 1:1, 2:7, 3:3}` — not `3 - single`, and not
+the same as M. With the M table the node reported `X geometry = -0.7` where the SDK says
+`-390.6`, i.e. it showed the **wear** column under the **geometry** label: plausible, and
+wrong. `fnToolOffsets` now picks the table from `sysinfo.mttype`, the same discriminator
+`tofsTypeName()` already used for the labels.
+
+### Everything that matched
+
+| quantity | SDK call | result |
+|---|---|---|
+| `ofs_type` / `use_no` | `cnc_rdtofsinfo` | identical after fix (2/99, 2/99, 1/99) |
+| per-type offset values | `cnc_rdtofs(1, type=0..3)` | `data` and `raw` identical on all four types, both machine types |
+| `max_group` / `max_tool` / `max_minute` / `max_cycle` | `cnc_rdtlinfo` | identical (256 / 4 / 100000 / 99999999) |
+| `group_count` | `cnc_rdngrp` | identical (19) |
+| `using_group` / `next_group` / `selected_group` | `cnc_rdusegrpid` | identical (the node turns 0 into `null`) |
+| every group's `tool_count`, `life`, `counter`, `count_type`, `life_rest_raw` | `cnc_rdgrpinfo4` | identical, and `remaining` / `usage_percent` recomputed from the SDK's own numbers reproduces the node's |
+| `geometry_z` | `cnc_rd2tlifedata` + the offset table | the compensation number is `h_code` (or `tool_num` when `h_code` is 0) and the value equals the Z-geometry column |
+
+**`EW_NOOPT` was exercised on real hardware for the first time.** `10.192.233.93` has no
+tool-life management option: `cnc_rdgrpinfo4` answers `EW_NOOPT (6)`, the node throws with
+that name and code, and nothing in the payload pretends otherwise. SDK and node agree that
+the option is absent rather than that the machine has no groups.
+
+## Multi-path machines: the node reads path 1 only, and there is no way to ask otherwise
+
+`docs/FANUC_Focas_API/Document/SpecE/Misc/cnc_setpath.xml`:
+
+> Selects the path number which is the target path in the multi-path system or system with
+> loader control. **All Data window library functions input from/output to the CNC's path
+> selected by this function.**
+
+`cnc_getpath` returns the current `path_no` and the machine's `maxpath_no`. The selection is
+**per handle**, not per call: it changes what every later `cnc_statinfo`, `cnc_rdposition`,
+`cnc_rdtofs`, `cnc_rdprogdir`, `cnc_rdparam3`, … returns for that session.
+
+**`focas.js` never calls `cnc_setpath` (or `cnc_getpath`).** Every connection therefore
+reads whatever path the controller defaults to. Measured on the three 31i:
+
+| machine | `path_no` | `maxpath_no` |
+|---|---|---|
+| `10.192.233.196` | 1 | 1 |
+| `10.192.232.190` | 1 | 1 |
+| `10.192.233.93` | 1 | **2** |
+
+So `10.192.233.93` is a **two-path** machine and the node reports path 1 only. Verified by
+selecting path 2 on that session and reading again:
+
+| | path 1 (what the node sees) | path 2 |
+|---|---|---|
+| `cnc_rdprgnum.main` | `29688261` | `95225261` |
+| `cnc_rdposition` axis count | **5** (X Z C Y T) | **7** |
+| positions | X 376.027, Z 268.627, C 330.000 … | all 0 on the first axes, Z 200.000 … |
+
+`cnc_setpath(2)` returned `EW_OK` and the readings changed, so this is not a decode
+question — path 2's data is simply never requested. `cnc_setpath(1)` restored the previous
+reading exactly, which also shows the switch is a session-level selector and not something
+that moves the machine.
+
+**What the SPEC says is per-path in the functions the node already calls.** Three of them
+carry the caveat explicitly, and all three are read every poll:
+
+- `cnc_statinfo` — "*In case of multi-path, all status exist for each path*", and "in case of
+   multi-path, there are difference of path for only 'Status of axis movement, dwell' and
+  'Status of M,S,T,B function'". So `motion` / `mstb` are legitimately path-scoped.
+- `cnc_statinfo2` — the same sentence for `ODBST2`.
+- `cnc_rdparam3` — `absolute` selects "relative axis (the current path)" vs "absolute axis
+  (all CNC paths)". The node passes the axis number as arg 3 and **leaves `absolute` at 0**,
+  i.e. current path, which is the behaviour documented above and not a bug on its own.
+- `cnc_rdtofs` / `cnc_rdtofsr` / `cnc_rdtofsinfo` — the SPEC sizes the table "each path", so
+  the offset table is per path by construction.
+
+**What this means for a flow.** A multi-path machine reports half its axes and half its
+programs, with no `errors` entry and no null — the payload is internally consistent, it is
+just scoped to path 1. That is the "plausible and wrong" shape this project treats as the
+dangerous one, so it is recorded here rather than left implicit.
+
+### How the path is actually selected on the wire, 2026-12-04
+
+`cnc_setpath` puts **no frame** on the wire. Captured through the DLL proxy on
+`10.192.233.93`: `cnc_setpath(2)` → `EW_OK`, `cnc_setpath(3)` → `EW_PATH (11)`, and the
+capture shows zero request frames for either call. `cnc_getpath` likewise emits nothing.
+
+What changes is the **`c2` word of every subsequent request**. Measured directly:
+
+```
+path 1 → c1=1 c2=1 func=0x001c     (cnc_rdprgnum)
+path 2 → c1=1 c2=2 func=0x001c     (reads a different main program)
+```
+
+So the "path" is not a request parameter and it is not a session handshake — it is the second
+command word, `1` for path 1 and `2` for path 2. Every Data-window call carries it, which is
+consistent with `c2` already being documented here as a per-function variant selector
+(`pmc_rdalmmsg` is 2/1, `pmc_rdpmcrng` is 2/1, and 1/2 answers `EW_PATH`).
+
+**`maxpath_no` IS on the wire — in the open handshake, at `+22`.** An earlier version of this
+note said it could not be read; that was wrong.
+
+`cnc_getpath` itself emits **no frames** (five consecutive calls, `new_frames=0` each). What
+it reads is the library's local state, filled from the **open handshake reply** — a 360-byte
+body this client already receives on every connect.
+
+Pinned by capturing the `0x0102` body through the DLL proxy on three machines:
+
+| machine | `cnc_getpath` `maxpath_no` | open body `+22` |
+|---|---|---|
+| `10.192.233.93` | 2 | **2** |
+| `10.192.232.190` | 1 | **1** |
+| `10.192.233.196` | 1 | **1** |
+
+So the count is free: `connect()` stores `res.data.readUInt16BE(22)` as `this.maxpath`
+(falling back to 1 when the body is too short). No extra round trip.
+
+Other shorts in that body also differ (`+16`/`+18` are `12` vs `5`, `+60` is `4` vs `2`), but
+`+22` is the one that matches `maxpath_no` exactly on all three, so it is what the code reads.
+
+### Implemented
+
+| where | change |
+|---|---|
+| `focas.js` | `Focas(ip, port, { path })` (the old numeric `timeout` third argument still works); `this.path`; `_reqSingle`'s `c2` accepts `null` meaning "use `this.path`" |
+| `focas.js` | all **38** Data-window call sites now pass `c2 = null`; the three `pmc_*` calls keep their own explicit `c1`/`c2` constants, because there `c2` is a PMC unit selector and not a path |
+| `fanuc-focas.js` | `collect(..., path)`; config node stores `path`; `msg.path` overrides it per message; every payload gains a **`path`** field beside `timestamp` |
+| `fanuc-focas.html` | **Path** field on the config node, shown in the node label when it is not 1, plus a help section |
+
+Verified end to end on `10.192.233.93` through the real node:
+
+```
+config path=1: payload.path=1  axes=5  program=O453
+config path=2: payload.path=2  axes=7  program=O1453
+msg.path=2 override (config is 1): payload.path=2  axes=7
+```
+
+The four offline verifiers and six online suites still pass; `path` defaults to 1, which is
+what the single-path machines use and what every existing flow expects.
+
+**Path iteration.** `max_path` is now known, so the node can enumerate: Path field `all`
+(or `msg.path = 0` / `"all"`) makes `collect()` first open one connection to learn
+`max_path`, then read **one connection per path** — the path is connection-level state, so it
+cannot be changed mid-session — and return an array of payloads, each carrying `path` and
+`max_path`. Verified on `10.192.233.93` through the real node:
+
+```
+config path=1   → {"path":1,"max_path":2,"axes":5, …}
+config path=2   → {"path":2,"max_path":2,"axes":7, …}
+config path=all → [ {"path":1,…}, {"path":2,…} ]
+```
+
+One extra open/close per path is the cost. On a single-path machine `all` still returns an
+array (of one), so a flow using `all` should treat the result as a list.
+
+**A self-correction worth keeping.** The first version of this section claimed the path count
+could not be obtained at all. It was concluded from `cnc_getpath` emitting no frames, without
+checking the open reply — where the value had been sitting on every connection. Two lessons:
+"this call sends nothing" does not mean "this value is not on the wire", and the answer was
+one frame earlier in the transcript than the place being inspected.
+
+## Path comparison on `10.192.233.93`, and the multi-frame `c2` bug it exposed, 2026-12-04
+
+`node tools/dump-payload.js 10.192.233.93 8193 all` produced both paths' payloads in one
+`logs/` file. Of **123 flattened fields, 87 are identical and 36 differ** — and the shape of
+that difference is the interesting part.
+
+### What differs, and why it should
+
+| field | path 1 | path 2 |
+|---|---|---|
+| `controller.axes` | 5 | 7 |
+| axis names | `X1 Z1 C1 Y1 T1` | `X2 XS Z2 C2 Y2 B2 T2` |
+| spindle names | `S1 S2` | `S3 S4` |
+| `active_program.main_program` | `O453` | `O1453` (comments differ too) |
+| `sequence_number` | 5 | 90 |
+| `block_count` | 1343 | 111 |
+| `part_count` | 24664 | 24718 |
+| `timers.cutting_time` | 2697h 49m | 167h 49m |
+| modal `F` / `S` / `T` / `M1` | 0.1 / 1500 / 1111 / 85 | 500 / 500 / 4040 / 246 |
+| `tool_offsets.offsets` | non-zero | all zero |
+
+### What is identical, and confirms they are one machine
+
+`cncid` (`3c7b5d01-9e815cd2-be2b2789-6462c4a8`), `cnc_type`/`series`/`version`/`mt_type`,
+`pmc_title` (`DMG MORI CO.,LTD. / NZX SERIES`), `system_software.count` (24),
+`program_memory.registered_programs` (89), `tool_offsets.ofs_type` (1, memory B),
+`use_no` (99), `alarm_status` (0), `active_alarms` / `pmc_alarms` (empty),
+`machine_state.mode` (MEMory), calendar date/hour/minute, `maintenance.items`.
+So the two paths share the CNC identity and the offset-table *shape* but not its contents —
+which is what "each path" means in the SPEC.
+
+### The bug this comparison found
+
+**`readaxes()` hard-coded `c2 = 1` inside its sub-commands and leaked path 1's positions
+onto path 2.**
+
+`readaxes` is the only caller of `_reqMulti`, which packs several sub-commands into **one
+frame**. Each sub-command carries its own `c2` word, written by `readaxes` itself — so the
+`c2 = null → this.path` rule added to `_reqSingle` never reached it. Measured on
+`10.192.233.93`:
+
+```
+0x26 c2=1 on path 2  → [376.027, 268.627, 330.000, 0, 224.996]      ← path 1's positions
+0x26 c2=2 on path 2  → [0, 0, 200.000, 0, 0, 799.983, 202.497]      ← path 2's, matches SDK
+```
+
+The SDK's `cnc_rdposition(-1)` sends `c2=2` on path 2 and reports
+`[0, 0, 200.000, 0, 0, 799.983, 202.497]`, so the single-selector read was already correct —
+only the multi-frame path was wrong. That is why the dumping comparison caught it and
+`verify-focas-api.js` did not: the latter runs single-path by default.
+
+Fixed by writing `this.path` into each sub-command. Diagnosing this also explains the
+symptom that looked like a decode fault: path 2 has **7 axis names** but its position array
+carried **path 1's 5 values followed by two zeros**, i.e. a self-consistent-looking payload
+with the wrong machine's numbers.
+
+**Lesson.** When a `c2` default is introduced on one request primitive, every *other* place
+that writes a `c2` by hand has to be found. `_reqMulti` was one of them.
+
+### `path=all` returns `{ device, paths }`, and the split is checked at runtime
+
+SPEC's rule of thumb settles the default: `cnc_setpath.xml` says "*All Data window library
+functions input from/output to the CNC's path selected by this function*". So **everything is
+path-scoped unless there is a positive reason to call it machine-wide**, and absence of the
+phrase "per path" on a page means nothing — eleven functions this node calls
+(`cnc_sysinfo`, `cnc_rdprgnum`, `cnc_rdseqnum`, `cnc_rdaxisnum`, `cnc_rdaxisname`,
+`cnc_rdspdlname`, `cnc_rdsvmeter`, `cnc_rdblkcount`, `cnc_rdprogdir`, `cnc_rdcommand`,
+`cnc_gettimer`) carry no path wording at all and yet returned **different values** on the two
+paths of `10.192.233.93`.
+
+So the payload is shaped as:
+
+```json
+{ "device": { "controller": { "cnc_type": "31", … }, "machine_id": {…},
+              "system_software": {…}, "pmc_title": {…}, "program_memory": {…},
+              "maintenance": {…}, "max_path": 2 },
+  "paths": [ { "path": 1, "max_path": 2, "controller": { "axes": 5 }, … },
+             { "path": 2, "max_path": 2, "controller": { "axes": 7 }, … } ] }
+```
+
+| bucket | keys | why |
+|---|---|---|
+| `device` | `machine_id` (`cncid`), `system_software`, `pmc_title`, `program_memory` (capacity), `maintenance`, `max_path` | identical on both paths **and** semantically whole-machine |
+| `device.controller` | `cnc_type`, `mt_type`, `series`, `version`, `max_axes` | same reason |
+| `paths[].controller` | **`axes`** | 5 on path 1, 7 on path 2 — the object is mixed, which is why the split is per key and not per object |
+| `paths[]` | everything else | differs per path, or the SPEC marks it per-path |
+
+**The split is a hypothesis that the code tests, not an assumption.** `device` is taken from
+path 1 and then compared key by key against every other path; any key that disagrees is
+**demoted back into `paths[]`** and named in `device_mismatch`. A wrong classification
+therefore shows up as an extra `device_mismatch` entry plus the key present on every path, not
+as a silently wrong single copy.
+
+A **single-path** read (`path: 1`) is unchanged: the same flat object as before, plus `path` /
+`max_path`. Only `path=all` produces the `{ device, paths }` shape, so existing flows are
+unaffected.
+
+Note that three of the "identical on both paths" fields are only *temporarily* identical and
+are therefore **not** in `device`: `machine_state` (`motion`/`mstb` — the SPEC says these are
+per-path and both paths merely happened to be `Stopped`/`Inactive`), `alarm_status`
+(both zero), and `pmc_read` (the PMC bytes coincide). They stay in `paths[]`.
+
+## All Data timing, and what made it faster, 2026-12-04
+
+Measured with `node tools/time-all-data.js <ip> 8193 <path> <runs>`, which wraps every
+`Focas` reader and records wall time, the sum of reader time, and each reader's call count.
+Logs and full payloads land in `logs/`; `tools/timing-report.js` summarises them.
+
+### Before → after
+
+| machine / path | before | after | change | frames per poll |
+|---|---|---|---|---|
+| `10.192.233.93` `path=all` (2 paths) | 2328 ms | **2039 ms** | −12 % | 108 → 94 reader calls |
+| `10.192.233.196` `path=1` | 1806 ms | **1520 ms** | −16 % | 79 → 66 |
+| `10.192.233.93` `path=1` | 1204 ms | ~1000 ms | −17 % | 54 → 44 |
+
+`path=all` is close to double `path=1` because each path opens its own connection and runs
+the full read set — the path is connection-level state, so that cost cannot be shared.
+
+### What was actually optimised (three redundant things, no semantic change)
+
+**(1) `cnc_rdparam3` accepts an end number, so seven reads became one.**
+
+`readparam3(axis, 6750, 6758)` returns **9 records of 264 bytes** (measured: 2376 bytes),
+one per parameter number. The timers used to read 6750, 6751, 6752, 6753, 6754, 6757, 6758
+as **seven separate round trips** (155 ms); `part_count` did 6711 and 6712 as two. Both are
+now one range read. `parseParamBody` already walked multiple records per stride — this is the
+multi-record path that had no live evidence before, and the range read confirms it decodes
+9 records correctly (`6750..6758` gave the same values as nine single reads).
+
+Effect: `readparam3` 60 calls / 918 ms → **18 calls / 329 ms**.
+
+**(2) Axis and spindle counts were re-read 14 times per poll.**
+
+`readaxiscount` was called from `readsvmeter` (2×), `readspmeter` (1×), `readaxes` (4×) and
+others — 14 calls, each issuing its own request. The count cannot change within a connection
+(it changes only with the path, and the path is connection-level state), so it is now cached
+on the instance. Verified: **14 calls → 1 frame**.
+
+Effect: `readaxiscount` 543 ms → **218 ms**.
+
+**(3) The tool-offset table was read twice per poll.**
+
+`fnAll` reads `tool_offsets` for the field and `attachGeometryZ` reads the same table again
+for Z-geometry. Cached per connection: **8 range reads → 4**.
+
+Effect: `readtofsr` 24 calls → **12** on a single path (4 types × 2 reads became 4).
+
+### What was deliberately left alone
+
+- **`listprog` (126 ms/call)** page-walks 19 records at a time and stops on a short page.
+  Raising the page size is possible but the controller's cap is unknown (the tool-group
+  reader already refuses above 103 entries), and a rejection would cost a retry — worse than
+  the current predictable cost.
+- **`readtofsr` still reads the full 99-number table for all four types.** A `use_no`-sized
+  read is what the payload promises (`offsets.length === use_no`), so trimming it would
+  change the contract.
+- **`read2tlifedata` is one round trip per tool group** (19 on `10.192.233.196`, 292 ms).
+  The SDK has no batch form for it.
+- **Nothing was made concurrent.** FOCAS is strictly sequential on one socket; `Promise.all`
+  would corrupt the stream. Running several connections in parallel would take several
+  controller session slots out of the ~5 available, which is what the node's queue exists to
+  avoid.
+
+### `geometry_z` is a lookup into `tool_offsets`, but the lookup key must still be read
+
+Verified on `10.192.233.196` by comparing every group's `geometry_z` against the same
+offset number in `tool_offsets`: **19 of 19 are identical to the last digit**
+(`130.372, 138.048, 98.968, …`). So the *value* needs no separate read — which is why
+`attachGeometryZ` now reuses the already-read `tool_offsets` table instead of issuing its own
+`readtofsr` (that was 4 extra range reads per poll, removed).
+
+**The mapping cannot be dropped, though.** `tool_offsets` contains offset *numbers* and the
+four type columns; it contains no group. The only source for "group N uses offset M" is
+`cnc_rd2tlifedata`, whose `h_code` is the answer (falling back to `tool_num` when
+`h_code` is 0). Measured on `.196`:
+
+| group | tool_num | h_code | offset used |
+|---|---|---|---|
+| 1 | 1 | **1** | 1 |
+| 2..13 | 2..13 | 0 | tool_num |
+| **14** | 14 | **11** | 11 |
+| 22 | **1** | 0 | 1 |
+| 23 | 23 | 0 | 23 |
+
+Group 14 and group 22 show why this is not derivable: group 14's *group number* is 14 but it
+compensates with **offset 11**, and group 22's tool number is **1** (the same offset as group
+1's). A `group → group` guess would be wrong on both.
+
+**And `cnc_rd2tlifedata` has no range form.** Probed 2026-12-04:
+
+| request | result |
+|---|---|
+| `0x004d(1, 0)` | 24 bytes, one group |
+| `0x004d(1, 1)` | `EW_ATTRIB (4)` |
+| `0x004d(1, 2/5/19/99)` | frame type **`0x2103`**, error word `0xffef` = **`EW_PROTOCOL (-17)`** |
+
+So the second argument must be 0 and the call is one group per round trip. `cnc_rdgrpinfo4`
+cannot substitute — its `IODBTGI4` has no `h_code`/`tool_num` — and no group can be skipped:
+on `.196` all 19 groups with `n_tool > 0` returned a usable H code (zero `EW_NUMBER`, zero
+zero-of-value).
+
+Result: **19 round trips are the protocol floor** for `geometry_z`, and `0x08` is now 4 reads
+per poll (one per offset type) instead of 8.
+
+| machine | before this pass | after |
+|---|---|---|
+| `10.192.233.196` `path=1` | 1806 ms (original) | **1415 ms** |
+| `.196`, cumulative vs original | — | **−21.6 %** |
+
+Frame counts per `All Data` on `.196` (single path): 65 total, of which `0x08` 4 and
+`0x4d` 19. `geometry_z` still matches `tool_offsets` on all 19 groups after the change.
 
 ---
 

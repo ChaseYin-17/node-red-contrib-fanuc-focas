@@ -142,18 +142,30 @@ read back as arrays alongside the names they belong to:
 
 ```json
 {
-  "spindle_load_percent": 4,
-  "spindle_load_percents": [4],
+  "spindle_load_percent": 0,
+  "spindle_load_percents": [0],
   "spindle_load_names": ["S"]
 }
 ```
+
+Every payload also carries `path` (the FOCAS path it was read on) alongside `timestamp`;
+on a single-path controller it is `1`.
 
 `servo_load_percent` is an **array, one entry per servo axis**, in the same order as
 `servo_load_axes`. For the spindle the scalar `spindle_load_percent` is the first spindle,
 so a single-spindle flow needs no change, while `spindle_load_percents` carries all of them.
 
-> **Loads can exceed 100 %.** The load meter is not clamped: a heavy cut on this 31i read
-> `241`, and `122` is ordinary. Do not use `load > 100` as a fault test.
+> **`spindle_load_percent` is the controller's answer, and on the 31i machines here it is
+> `0`.** `cnc_rdspmeter(type=0)` sends selector `4` on the wire and those controllers return
+> 0 there; `0x40[0]` (the selector `cnc_rdspload` uses) returns a different, unclamped number
+> in the 0..180 range that swings on a stable cut and stays ~150 at an idle spindle, so it is
+> not a spindle load either. The value is reported as the controller answers it rather than
+> substituted, because a plausible-looking number from an unidentified selector is worse
+> than an honest zero. Spindle **speed** (`actual_spindle_rpm`, selector `5`) is verified and
+> correct.
+>
+> **Servo loads can exceed 100 %.** A heavy cut on this 31i read `241`, and `122` is
+> ordinary. Do not use `load > 100` as a fault test for the servo meter.
 >
 > Both meters decode **one 8-byte record per axis / spindle** (`data` at +0, `unit` at +4,
 > `dec` at +6 — the field at +4 reads `10` on every record and is not the `LOADELM` unit
@@ -794,8 +806,8 @@ The rules are otherwise unchanged:
     "distance_to_go": { "DIST": [0, 0, 0] },
     "servo_load_percent": [12, 7, 31],
     "servo_load_axes": ["X", "Y", "Z"],
-    "spindle_load_percent": 4,
-    "spindle_load_percents": [4],
+    "spindle_load_percent": 0,
+    "spindle_load_percents": [0],
     "spindle_load_names": ["S"],
     "servo_load_current_amps": [1.85, 0.42, 3.07]
   },
@@ -919,6 +931,48 @@ Both are enums, not booleans — collapsing them to a flag loses a state:
 
 ---
 
+## Multi-Path Machines
+
+On a CNC with more than one **path** (multi-path / loader-control systems), a FOCAS
+Data-window read answers for the path the request selects. The **Path** field on the config
+node chooses it (default `1`).
+
+A single-path read is unchanged and carries `path` / `max_path` next to `timestamp`.
+
+Set the Path field to **`all`** (or `msg.path = 0` / `"all"`) to read every path. The payload
+is then split into machine-wide facts and per-path readings, so nothing whole-machine is
+repeated once per path:
+
+```json
+{
+  "device": {
+    "controller": { "cnc_type": "31", "mt_type": "TT", "series": "G413", "version": "70.0", "max_axes": 32 },
+    "machine_id": { "cncid": "3c7b5d01-…" },
+    "system_software": { … }, "pmc_title": { … },
+    "program_memory": { … }, "maintenance": { … },
+    "max_path": 2
+  },
+  "paths": [
+    { "path": 1, "max_path": 2, "controller": { "axes": 5 },  "active_program": { "main_program": "O453" }, … },
+    { "path": 2, "max_path": 2, "controller": { "axes": 7 },  "active_program": { "main_program": "O1453" }, … }
+  ]
+}
+```
+
+`device` holds only what is identical on every path **and** whole-machine by nature —
+`cncid`, CNC type/series/version, software list, PMC title, program-memory capacity,
+maintenance items. Note `axes` stays in `paths[].controller`: it is 5 on one path and 7 on
+the other.
+
+Because "identical on both paths" is a hypothesis, the code checks it: `device` is compared
+key by key across every path, and any key that disagrees is moved back into `paths[]` and
+listed in `device_mismatch`. A mis-classification shows up as that field, never as one
+silently-wrong copy.
+
+The path count comes from the controller's **open-handshake reply** (byte `+22`), received on
+every connect — no extra call is made. FOCAS carries the path in the request's `c2` command
+word (`c2=1` for path 1, `c2=2` for path 2). See `docs/PROJECT_NOTE.md` § *Multi-path machines*.
+
 ## Multiple Machines
 
 Create one **FANUC Controller** config node per machine, each with its own IP address. Wire separate polling chains independently:
@@ -940,6 +994,27 @@ Create one **FANUC Controller** config node per machine, each with its own IP ad
 No additional npm dependencies — uses only Node.js built-ins (`net`, `Buffer`).
 
 ---
+
+## Verification
+Everything the node reads is checked against the vendor library (`Fwlib64.dll`, loaded through
+ctypes) or against captured wire bytes. The scripts are read-only; the measurements behind them
+are in [`docs/PROJECT_NOTE.md`](docs/PROJECT_NOTE.md).
+
+```bash
+node tools/verify-decoders-offline.js            # no controller needed
+node tools/verify-tier12-offline.js              # no controller needed
+node tools/verify-node-toollife-offline.js       # no controller needed
+node tools/verify-node-alarms-offline.js         # no controller needed
+node tools/verify-focas-api.js <ip>              # every reader, with cross-checks
+node tools/verify-axes-vs-sdk.js <ip>            # Axes Data vs the SDK, same second
+node tools/verify-tool-vs-sdk.js <ip>            # tool_life / tool_offsets vs the SDK
+node tools/verify-load.js <ip>                   # load-meter selector identity
+node tools/verify-pipeline.js <ip>               # SPEC -> focas.js -> fanuc-focas.js
+node tools/dump-payload.js <ip> [path|all]       # every payload written to logs/
+node tools/time-all-data.js <ip> [path|all]      # one poll timed, per reader
+```
+
+`logs/` is gitignored; payload dumps and timing reports land there.
 
 ## Technical Notes
 

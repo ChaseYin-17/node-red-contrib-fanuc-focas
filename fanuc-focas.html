@@ -6,10 +6,14 @@
             name:       { value: '' },
             host:       { value: '192.168.0.100', required: true },
             port:       { value: '8193',          required: true },
+            path:       { value: '1',             required: true },   // 1..N，或 all
             cnc_series: { value: '16',            required: true },
         },
         label: function() {
-            return this.name || `${this.host}:${this.port}`;
+            const raw = String(this.path === undefined ? '' : this.path).trim();
+            const tag = raw === 'all' ? ' · all paths'
+                      : (parseInt(raw, 10) > 1 ? ` · path ${parseInt(raw, 10)}` : '');
+            return (this.name || `${this.host}:${this.port}`) + tag;
         }
     });
 </script>
@@ -28,9 +32,13 @@
         <input type="text" id="node-config-input-port" placeholder="8193">
     </div>
     <div class="form-row">
+        <label for="node-config-input-path"><i class="fa fa-code-fork"></i> Path</label>
+        <input type="text" id="node-config-input-path" placeholder="1 or all">
+    </div>
+    <div class="form-row">
         <label for="node-config-input-cnc_series"><i class="fa fa-microchip"></i> CNC Series</label>
         <select id="node-config-input-cnc_series">
-            <option value="16">Series 16 / 18 / 21 / 0i / 30i  (most machines)</option>
+            <option value="16">Series 16 / 18 / 21 / 0i / 30i</option>
             <option value="15">Series 15 / 15i</option>
         </select>
     </div>
@@ -256,6 +264,30 @@
 <script type="text/html" data-help-name="fanuc-focas">
     <p>Polls a FANUC CNC controller via FOCAS2 TCP and outputs <code>msg.payload</code>.</p>
 
+    <h3>Multi-path controllers</h3>
+    <p>On a CNC with more than one <strong>path</strong>, every FOCAS Data-window read answers
+    for one path. FOCAS carries the path in the request's <code>c2</code> command word
+    (<code>c2=1</code> for path 1, <code>c2=2</code> for path 2), captured from the vendor
+    library on 2026-12-04.</p>
+    <p>The config node's <strong>Path</strong> field selects one path (<code>1</code>, the
+    default), or <code>all</code> to read every path. Every payload carries
+    <code>path</code> and <code>max_path</code>, so readings can be told apart.</p>
+    <p>With <code>all</code>, the payload is split into machine-wide facts and per-path
+    readings, so nothing whole-machine is repeated once per path:</p>
+    <pre>{
+  "device": { "controller": { "cnc_type": "31", … },
+              "machine_id": { "cncid": "…" }, "pmc_title": { … }, "max_path": 2 },
+  "paths": [ { "path": 1, "max_path": 2, "controller": { "axes": 5 }, … },
+             { "path": 2, "max_path": 2, "controller": { "axes": 7 }, … } ]
+}</pre>
+    <p><code>device</code> is compared key by key across every path; a key that differs is
+    moved back into <code>paths[]</code> and listed in <code>device_mismatch</code>.</p>
+    <p><code>msg.path</code> overrides the configured path for a single message
+    (<code>1</code>, <code>2</code>, or <code>0</code>/<code>"all"</code>).</p>
+    <p>The path count comes from the controller's open-handshake reply (byte
+    <code>+22</code>), which is read on every connect — <code>cnc_getpath</code> itself puts
+    no bytes on the wire.</p>
+
     <h3>Function</h3>
     <dl class="message-properties">
         <dt>All Data</dt><dd>Full combined payload (controller, state, timers, program, alarms)</dd>
@@ -272,7 +304,9 @@
             <code>servo_load_axes</code>; servo load current returns the same axes in Ampere
             (<code>servo_load_current_amps</code>); spindle load returns
             <code>spindle_load_percent</code> (first spindle) with <code>spindle_load_percents</code>
-            and <code>spindle_load_names</code>.</dd>
+            and <code>spindle_load_names</code>. Note <code>spindle_load_percent</code> is whatever the
+            controller answers for the load selector — the 31i machines this was verified on answer
+            <code>0</code>. Spindle <em>speed</em> (<code>actual_spindle_rpm</code>) is verified.</dd>
         <dt>Parameters</dt><dd>Raw parameter values by number</dd>
         <dt>Program Number</dt><dd>Running and main program numbers with comments</dd>
         <dt>Part Count</dt><dd>Required and lifetime total parts</dd>

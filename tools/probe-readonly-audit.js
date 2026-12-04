@@ -192,8 +192,12 @@ async function read(f, c3, args = [], label = '') {
     h('10. cnc_rdsvmeter (0x56) / cnc_rdspmeter (0x40)');
     await read(f, 0x56, [1], 'svmeter reading=1 (%)');
     await read(f, 0x56, [3], 'svmeter reading=3 (A)');
-    await read(f, 0x40, [0, -1], 'spmeter type=0 (load)');
-    await read(f, 0x40, [1, -1], 'spmeter type=1 (speed)');
+    // 0x40's first argument is a selector, not the C `type`: captured 2026-12-04 from the
+    // vendor library, cnc_rdspmeter(load)=4 and cnc_rdspmeter(speed)=5. Sending 0/1 lands
+    // on cnc_rdspload / cnc_rdspmaxrpm instead.
+    await read(f, 0x40, [4, -1], 'spmeter selector 4 (load)');
+    await read(f, 0x40, [5, -1], 'spmeter selector 5 (speed)');
+    await read(f, 0x40, [1, -1], 'selector 1 = maximum rpm, not speed');
 
     h('DONE — every request above was a read');
     await f.disconnect();

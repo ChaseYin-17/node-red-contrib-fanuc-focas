@@ -105,11 +105,11 @@ const ALM_TYPES_30I = {
 };
 const ALM_TYPE_ALL = -1;   // -1 = all type, valid on every series
 
-// 选择适用于这台控制器的枚举 / 文本宽度。
+// 选择适用于该控制器的枚举 / 文本宽度。
 //
-// 由控制器自己报的 CNC 类型决定。cnc_series 只是流程配置时写入的值，而从其他机器
-// 拷来的流程带着的是那台机器的系列 —— 让它说了算，会给每条报警贴错标签而
-// type_code 不变，所以错表是无声的。只有在 cnc_type 什么都说不出来时，才参考它。
+// 由控制器自己报的 CNC 类型决定。cnc_series 只是流程配置时写入的值，从其他机器拷来
+// 的流程带的是那台机器的系列 —— 让它说了算会给每条报警贴错标签而 type_code 不变，
+// 所以错表是无声的。只有在 cnc_type 什么都说不出来时，才参考它。
 //
 // 注意：cnc_type `' 0'` 覆盖整个 0i 系列，无法区分 0i-A/B/C（16i 枚举）与
 // 0i-D/F（30i 枚举），系列选择器也表达不了。0i-D/F 今天常见得多，所以它是
@@ -159,7 +159,7 @@ async function fnStatusInfo(focas, runModes) {
     if (!state) return null;
     // mstb 是 0 = "***"（其他）、1 = FIN —— 表示 M/S/T/B 功能已经 FINished（完成），
     // 不是“正在活动”。motion 是 0 = ***、1 = MoTioN、2 = DWeLl，所以暂停不是 "Moving"。
-    // 这两个标签以前都被压缩成布尔值。规格：cnc_statinfo.xml。
+    // 这两个标签是枚举，不是布尔值。规格：cnc_statinfo.xml。
     return {
         mode:      state.aut in AUT_MODES ? AUT_MODES[state.aut] : String(state.aut),
         run_state: state.run in runModes ? runModes[state.run] : String(state.run),
@@ -184,23 +184,22 @@ async function fnSystemInfo(focas) {
         version:  si.version.trim(),
         axes:     Number.isNaN(cur) ? null : cur,
         max_axes: si.maxaxis,
+        // 控制器报的路径总数（open 应答 +22）。1 = 单路径机。
+        max_path: focas.maxpath,
+        path:     focas.path,
     };
 }
 
 async function fnTimers(focas) {
-    // FOCAS 是严格串行的 —— 同一个 socket 上不能用 Promise.all
-    const p6750 = await focas.readparam3(ALLAXIS, 6750);
-    const p6751 = await focas.readparam3(ALLAXIS, 6751);
-    const p6752 = await focas.readparam3(ALLAXIS, 6752);
-    const p6753 = await focas.readparam3(ALLAXIS, 6753);
-    const p6754 = await focas.readparam3(ALLAXIS, 6754);
-    const p6757 = await focas.readparam3(ALLAXIS, 6757);
-    const p6758 = await focas.readparam3(ALLAXIS, 6758);
+    // 一次读 6750..6758 这个号段，而不是逐个读 7 次。`cnc_rdparam3` 的第二个参数
+    // 是**结束号**，区间读回的是 N 条定长记录（实测 9 条 = 2376 字节，7650..6758），
+    // 解码器按 stride 遍历它们。这 7 次往返在实测里占 155 ms/轮。
+    const p = await focas.readparam3(ALLAXIS, 6750, 6758);
     return {
-        power_on_time:       buildTimer(readParamVal(p6750, 6750)),
-        auto_operation_time: buildTimer(readParamVal(p6752, 6752), readParamVal(p6751, 6751)),
-        cutting_time:        buildTimer(readParamVal(p6754, 6754), readParamVal(p6753, 6753)),
-        cycle_time:          buildTimer(readParamVal(p6758, 6758), readParamVal(p6757, 6757)),
+        power_on_time:       buildTimer(readParamVal(p, 6750)),
+        auto_operation_time: buildTimer(readParamVal(p, 6752), readParamVal(p, 6751)),
+        cutting_time:        buildTimer(readParamVal(p, 6754), readParamVal(p, 6753)),
+        cycle_time:          buildTimer(readParamVal(p, 6758), readParamVal(p, 6757)),
     };
 }
 
@@ -220,11 +219,11 @@ async function fnProgramNumber(focas) {
 }
 
 async function fnPartCount(focas) {
-    const p6711 = await focas.readparam3(ALLAXIS, 6711);
-    const p6712 = await focas.readparam3(ALLAXIS, 6712);
+    // 6711 与 6712 相邻，一次区间读即可（原来两次往返）。
+    const p = await focas.readparam3(ALLAXIS, 6711, 6712);
     return {
-        required_parts:  readParamVal(p6711, 6711),
-        lifetime_total:  readParamVal(p6712, 6712),
+        required_parts:  readParamVal(p, 6711),
+        lifetime_total:  readParamVal(p, 6712),
     };
 }
 
@@ -330,41 +329,44 @@ async function fnToolLife(focas, log) {
 // 平台**只**凭这个值变化推断发生了换刀，所以解不出 Z 的组必须保持 null ——
 // "0" 会被读成一个真实的零偏置，而把 null 当零会每次轮询都凭空造出一次换刀。
 //
-// 两次读取，按这个顺序：
-//   1. cnc_rd2tlifedata  → 组的当前刀，给出 h_code（长度偏置号）
-//   2. cnc_rdtofsr       → 偏置表，给出那个号的 Z 几何值
+// 两步，按这个顺序：
+//   1. cnc_rd2tlifedata → 组的当前刀，给出 h_code（长度偏置号）  ← 每组建模一次
+//   2. 偏置表里那个号的 Z 几何列                                ← 复用 tool_offsets
 //
-// h_code 优先于 tool_num，因为它才是机器实际采用的号；在这台控制器上组 1 两者都
-// 读到 1，但它们是不同字段，只有 h_code 是补偿号。h_code 为 0 时改用 tool_num
-// 匹配，这是回退路径，与 collector 的做法一致。
+// h_code 优先于 tool_num，因为它才是机器实际采用的号：两者是不同字段，只有 h_code
+// 是补偿号。h_code 为 0 时改用 tool_num，这是回退路径，与 collector 的做法一致。
 //
-// 两次读取都是尽力而为：没有刀具寿命选件，或偏置表不可读时，各组就保持
-// GeometryZ 为 null。
+// 两步都是尽力而为：没有刀具寿命选件，或偏置表不可读时，各组就保持 GeometryZ 为 null。
 async function attachGeometryZ(focas, groups, log) {
     if (!groups.length) return;
 
-    // 偏置表只读一次，由所有组共享。它的类型标签按机型不同
-    // （M 系列是刀具长度，T 系列是 Z），所以 Z 那一列是按标签解析的，
-    // 而不是靠一个写死的下标。
+    // **值不用另读：它就在 tool_offsets 那张表里。**
+    // 实测 19/19 个组：geometry_z 与 tool_offsets 里同号的 Z 几何列逐位相同
+    // （10.192.233.196, 2026-12-04）。所以这里只复用已经读到的表，不重复读。
+    //
+    // 但**映射**必须问控制器：tool_offsets 里只有偏置号，没有"组 N 用哪个偏置号"。
+    // 那个关系只来自 cnc_rd2tlifedata 的 h_code（为 0 时回退 tool_num），而它是
+    // **单组读**的 —— 实测第二个参数非 0 会被 0x2103 + EW_PROTOCOL 拒绝，所以
+    // 每个组一次往返无法合并（组数 19 → 19 次）。
     let offsets = null;
-    try { offsets = await fnToolOffsets(focas); }
-    catch (e) { log('tool_life.tool_offsets_for_geometry', e); }
+    try { offsets = await fnToolOffsets(focas); }     // 已按连接缓存，命中即为 0 次往返
+    catch (e) { log('tool_life.tool_offsets_for_geometry', e); return; }
     if (!offsets) return;
+
+    // "Z 几何"是按**标签**解析的，不是写死的类型下标：M 系列叫 "tool length geometry"、
+    // T 系列叫 "Z geometry"，两者编号不同。
+    const zType = (offsets.types || []).find(t => Z_GEOMETRY_LABELS.has(t.label));
+    if (!zType) return;                     // 这台机器没有 Z 几何列
 
     const byNumber = new Map();
     for (const entry of offsets.offsets) byNumber.set(entry.number, entry);
-
-    // Z 列是按**标签**解析的，不是按固定的类型下标：M 系列叫它
-    // "tool length geometry"，T 系列叫 "Z geometry"，而两者的类型编号不同。
-    const zType = (offsets.types || []).find(t => Z_GEOMETRY_LABELS.has(t.label));
-    if (!zType) return;               // 这台机器根本没有 Z 几何列
 
     for (const group of groups) {
         let tool = null;
         try { tool = await focas.read2tlifedata(group.group, 0); }
         catch (e) {
             // EW_NUMBER 是没有当前刀的组的正常应答；其余会被记录。
-            // 无论哪种情况，这个组的 GeometryZ 都保持 null。
+            // 两种情况这个组的 geometry_z 都保持 null。
             if (!/EW_NUMBER/.test(String(e && e.message || e)))
                 log(`tool_life.rd2tlifedata(${group.group})`, e);
         }
@@ -375,10 +377,10 @@ async function attachGeometryZ(focas, groups, log) {
 
         const entry = byNumber.get(number);
         if (!entry) continue;
-        const value = entry.values[zType.type];
-        if (!value || value.raw === null || value.raw === undefined) continue;
+        const rec = entry.values[zType.type];
+        if (!rec || rec.raw === null || rec.raw === undefined) continue;
 
-        group.geometry_z = value.value.toFixed(value.dec);
+        group.geometry_z = rec.value.toFixed(rec.dec);
         group.geometry_z_offset = number;
     }
 }
@@ -448,20 +450,42 @@ async function fnPmcAlarms(focas) {
 
 // ── 刀具偏置（只读） ──────────────────────────────────────────────────
 // 补偿表：机器有多少个偏置，以及它们的值。用 cnc_rdtofsinfo + cnc_rdtofsr 读；
-// 那些看起来很接近的 0x2c/0x2d/0x2e 是别的函数，对任何参数都回同样的字节。
+// 位置上很接近的 0x2c/0x2d/0x2e 是别的函数，对任何参数都回同样的字节。
 //
 // 只有读。这里故意没有写路径：写 opcode 一旦错了会改变机器的偏置，
 // 而且这些写调用都没有可靠依据。
 //
-// 用范围形式，因为它比逐个偏移调用快得多：396 次单读耗时 5.5 s，而四次范围读
-// 163 ms。但它的 `type` 编号**不是**单读形式那一套：range type = 3 - single type，
-// 所以这里是按实际关系把规格枚举（单读形式遵循的那个）映射上去的，而不是假设。
+// 用范围形式，因为它比逐个范围调用快得多。但它的 `type` 编号**不是**单读形式那一套，
+// 而且映射**按 mt_type 分叉**（SPEC 的 cnc_rdtofsr 表）：
+//
+//   M 系列（Memory A，individual）：range 0 = single 3、1 = 2、2 = 1、3 = 0
+//   T 系列（Memory A/B）：range 1 = X 轴、3 = Z 轴、4 = 鼻 R …（不是 3 - single 的镜像）
+//
+// 实测 2026-12-04：10.192.233.196(`M`) 上 range 3 == single 3（130372）；而
+// 10.192.233.93(`TT`) 上 range 1 给的是 X 轴值（-390600，与 single 1 相同）——
+// 拿 M 的表去问 T 机，四个类型会整体错位。
 const TOFS_MAX_OFFSETS = 999;   // 规格列出的最大表；use_no 不对时会被夹紧
 
-// 单读类型（规格枚举）→ range 类型：single 0↔range 3、1↔2、2↔1、3↔0。
-const TOFS_RANGE_TYPE = { 0: 3, 1: 2, 2: 1, 3: 0 };
+// 单读类型（规格枚举）→ range 类型，两个系列各一张。
+const TOFS_RANGE_TYPE_M = { 0: 3, 1: 2, 2: 1, 3: 0 };
+// T 系列：节点对外暴露的四个 M 枚举在 T 上落到完全不同的 range 号。
+// 实测 2026-12-04 在 10.192.233.93(`TT`) 上逐个比对（single data == range data）：
+//   single 0 (X wear,   -700)     == range 5
+//   single 1 (X geom,   -390600)  == range 1
+//   single 2 (Z wear,    250)     == range 7
+//   single 3 (Z geom,   -211543)  == range 3
+const TOFS_RANGE_TYPE_T = { 0: 5, 1: 1, 2: 7, 3: 3 };
 
+// 偏置表在一次会话内是不变的（表只在换路径时变，而路径是连接级状态），所以按
+// 连接缓存。一次 All Data 里 `tool_offsets` 字段与 `tool_life` 的 GeometryZ 本来
+// 各读一遍同一张表（4 类型 × use_no 号，共 8 次范围读）；缓存后只有前 4 次真正发出去。
+// 实测（10.192.233.196, 2026-12-04）：`fnAll` 每轮 0x08 帧数从 8 降到 4。
 async function fnToolOffsets(focas) {
+    if (focas._tofsCache) return focas._tofsCache;
+    return (focas._tofsCache = await readToolOffsets(focas));
+}
+
+async function readToolOffsets(focas) {
     const info = await focas.readtofsinfo();
     // M 系列有这四种类型：刀尖半径与刀具长度，各分磨损和几何。
     // T 系列在同样的编号下是 X/Z/刀尖 R，所以标签来自控制器的 mt_type，
@@ -469,10 +493,14 @@ async function fnToolOffsets(focas) {
     const TYPES = [0, 1, 2, 3];
     const count = Math.min(Math.max(0, info.use_no | 0), TOFS_MAX_OFFSETS);
 
+    // range 号按 mt_type 选表：T/TT/MT 用 T 系列那张，其余用 M 系列。
+    const mt = String((focas.sysinfo && focas.sysinfo.mttype) || '').trim();
+    const RANGE = (mt === 'T' || mt === 'TT' || mt === 'MT') ? TOFS_RANGE_TYPE_T : TOFS_RANGE_TYPE_M;
+
     // 每种类型一次范围读，然后转置成每个偏置号一条。
     const byType = {};
     for (const t of TYPES) {
-        const rangeType = TOFS_RANGE_TYPE[t];
+        const rangeType = RANGE[t];
         byType[t] = rangeType === undefined
             ? []
             : await focas.readtofsr(1, count, rangeType);
@@ -515,8 +543,8 @@ async function fnToolOffsets(focas) {
 //   unreadable   = 这次读取根本没拿到应答（传输/会话失败，地址等），
 //                  readparam3 不会为“控制器拒绝”抛异常，它返回 null。
 //   value absent = 控制器应答了，但回包里没有 5001 的值。
-// 两者都不是“这台机器没有 5001”的可靠证据——拒绝和空应答在 focas.js 里落成同一个
-// null，所以这里只陈述看到什么，不猜测为什么。
+// 两者都不是“没有 5001”的可靠证据 —— 拒绝和空应答在 focas.js 里落成同一个 null，
+// 所以这里只陈述看到什么，不猜测为什么。
 async function readLengthUnit(focas) {
     let p;
     try {
@@ -680,9 +708,9 @@ async function fnWorkZeroOffsets(focas, maxAxis) {
         // 先试 ALL_AXIS：每个偏移一次往返，而不是每个轴一次（大表上是几十倍差距）。
         // 拒绝 ALL_AXIS 的控制器回答 null，于是落到下面的逐轴路径，所以这只是纯粹的提速。
         //
-        // 这里的**抛异常**不是拒绝 —— 是本文件里的故障，把它吞掉会把提速静默地变成
-        // 一条 21 秒的路径，而且仍然返回正确答案。所以要传播出去，让 bug 浮出水面，
-        // 而不是每次轮询都付代价。
+        // 这里的**抛异常**不是拒绝 —— 是真正的故障，把它吞掉会把提速静默地变成
+        // 一条 21 秒的路径，而且仍然返回正确答案。所以要传播出去，而不是每次轮询
+        // 都付代价。
         const all = await focas.readzofsall(n);
 
         if (all && all.length >= axes) {
@@ -908,7 +936,7 @@ async function fnAll(focas, runModes, cncSeries, log) {
     //     errors: { active_alarms: { code: 6, name: 'EW_NOOPT', error: '…' } }
     //
     // 错误通道是叠加上去的：`null` 仍表示“没读到”，`[]` 表示“读得干净、什么都没找到”，
-    // 数字表示控制器报的就是这个数。忽略 `errors` 的消费者行为与以前完全一样；
+    // 数字表示控制器报的就是这个数。忽略 `errors` 的消费者行为不变；
     // 读它的消费者能区分 EW_NOOPT（“没装这个选件”）与 EW_HANDLE（“会话丢了”），
     // 而这正是单靠日志送给远程 MQTT 消费者送不到的东西。
     //
@@ -1005,8 +1033,11 @@ function describeReadError(e) {
 // ── 主调度 ──────────────────────────────────────────────────────────────
 // `log(key, err)` 收到字段读不出来的原因。对 `all` 来说，同样的信息也在载荷的
 // `errors` 里；单函数读会抛异常，所以调用方直接看到错误对象。
-async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}) {
-    const focas    = new Focas(ip, port);
+// 一条连接、一条路径、一次功能读取。`collect()` 在 path = 0 时对它的每个路径调一次。
+async function collectPath(ip, port, cnc_series, fn, subtype, params, log, path = 1) {
+    // 多路径机床：FOCAS 的路径是请求帧的 c2 字，不是参数。`Focas` 把它做成实例状态，
+    // 这条连接上的所有 Data window 读就都落在这一条路径上（见 focas.js 的类注释）。
+    const focas    = new Focas(ip, port, { path });
     const runModes = cnc_series === '15' ? RUN_MODES_15 : RUN_MODES_16;
 
     let result;
@@ -1049,13 +1080,148 @@ async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}
         // 对列表形状的结果做对象展开会把它变成 {"0":..,"1":..}，
         // 所以 alarm_messages 保留数组，把时间戳作为属性挂上去。
         const timestamp = new Date().toISOString();
+        // 每个载荷都带 path / max_path：多路径机上两条路径的读数放在一起时，没有它就
+        // 分不清；max_path 让消费方能自己循环 1..max_path。
+        const tail = { timestamp, path, max_path: focas.maxpath };
         result = Array.isArray(result)
-            ? Object.assign(result, { timestamp })
-            : { ...result, timestamp };
+            ? Object.assign(result, tail)
+            : { ...result, ...tail };
     } finally {
         await focas.disconnect();
     }
     return result;
+}
+
+// ── path=all 的载荷拆分：设备级 vs 路径级 ─────────────────────────────
+//
+// 依据（见 docs/PROJECT_NOTE.md）：SPEC 的通例是 "All Data window library functions
+// input from/output to the CNC's path selected by this function"，所以**默认一切都是
+// 路径级**。只有实测两路径读数相同、且语义上是整机属性的键才归 device。
+//
+// device 里的键在运行时**逐个核对**：两条路径读出来不一样，就说明分类错了 —— 那些键
+// 会被降级回 paths[]，并记进 device_mismatch。绝不"取 path1 了事"。
+const META_KEYS = ['timestamp', 'path', 'max_path'];
+
+// 整个载荷都是整机级的功能
+const DEVICE_WHOLE = new Set(['machine_id', 'system_software', 'pmc_title',
+                              'program_memory', 'maintenance', 'pmc_read']);
+// 整机级字段清单（按功能）；默认用 DEVICE_TOP
+const DEVICE_TOP = ['machine_id', 'system_software', 'pmc_title', 'program_memory', 'maintenance'];
+// `controller` 是混合对象：型号/软件版本整机，`axes` 每路径各自（实测 5 vs 7）
+const CONTROLLER_WHOLE = ['cnc_type', 'mt_type', 'series', 'version', 'max_axes'];
+const DEVICE_BY_FN = {
+    system_info: CONTROLLER_WHOLE,      // system_info 的载荷就是 controller 的内容
+};
+
+// 把一份载荷拆成 { device, rest, meta }
+function splitOne(fn, payload) {
+    const meta = { timestamp: payload && payload.timestamp,
+                   path: payload && payload.path,
+                   max_path: payload && payload.max_path };
+    const device = {};
+    const rest = {};
+
+    if (!payload || typeof payload !== 'object') return { device: null, rest: payload, meta };
+
+    if (Array.isArray(payload)) {
+        // 列表形状（alarm_messages / pmc_alarms）：元信息是属性，整份算路径级
+        const copy = payload.slice();
+        return { device: null, rest: copy, meta };
+    }
+
+    // 决定这台功能的"整机键"清单
+    let devKeys = DEVICE_BY_FN[fn];
+    if (!devKeys && DEVICE_WHOLE.has(fn)) devKeys = null;   // null = 整份都是 device
+
+    if (devKeys === null) {
+        for (const k of Object.keys(payload))
+            if (!META_KEYS.includes(k)) device[k] = payload[k];
+        return { device: Object.keys(device).length ? device : null, rest: {}, meta };
+    }
+    if (!devKeys) devKeys = DEVICE_TOP;
+
+    for (const k of Object.keys(payload)) {
+        if (META_KEYS.includes(k)) continue;
+        if (k === 'controller' && payload.controller && typeof payload.controller === 'object'
+            && !Array.isArray(payload.controller)) {
+            const ctl = payload.controller;
+            const dev = {}, rem = {};
+            for (const ck of Object.keys(ctl))
+                (CONTROLLER_WHOLE.includes(ck) ? dev : rem)[ck] = ctl[ck];
+            if (Object.keys(dev).length) device.controller = dev;
+            if (Object.keys(rem).length) rest.controller = rem;
+            continue;
+        }
+        (devKeys.includes(k) ? device : rest)[k] = payload[k];
+    }
+    return { device: Object.keys(device).length ? device : null, rest, meta };
+}
+
+// 路径遍历。`path === 0` 表示"所有路径"：先连一次问出 max_path，再逐条路径读一遍，
+// 每条路径自己开一条连接（FOCAS 的路径是连接级状态，不能在中途改）。
+//
+// 控制器报的路径数来自 open 应答的 +22（见 focas.js 的 connect()），所以不需要
+// cnc_getpath —— 那个调用本身不发帧，读的是同一份本地状态。
+//
+// 返回 `{ device, paths: [ {path, …}, … ] }`：整机属性只出现一份，路径属性每条路径
+// 一份。device 的键**逐路径核对过**，不一致就降级回 paths 并记进 device_mismatch。
+async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}, path = 1) {
+    if (path > 0) return collectPath(ip, port, cnc_series, fn, subtype, params, log, path);
+
+    // path === 0：先探一次拿到 max_path
+    const probe = new Focas(ip, port, { path: 1 });
+    let maxPath = 1;
+    try { await probe.connect(); maxPath = probe.maxpath; }
+    finally { await probe.disconnect(); }
+
+    const raw = [];
+    for (let p = 1; p <= maxPath; p++)
+        raw.push(await collectPath(ip, port, cnc_series, fn, subtype, params, log, p));
+
+    const parts = raw.map(pl => splitOne(fn, pl));
+
+    // device：以 path1 的为准，然后逐键核对其它路径。不一致 → 分类错了。
+    const device = {};
+    if (parts[0].device) Object.assign(device, parts[0].device);
+    const mismatch = [];
+    for (let i = 1; i < parts.length; i++) {
+        const dev = parts[i].device || {};
+        for (const k of Object.keys(dev)) {
+            if (JSON.stringify(dev[k]) === JSON.stringify(device[k])) continue;
+            mismatch.push(`${i + 1}:${k}`);
+            delete device[k];
+        }
+    }
+    // 降级：被剔除的键必须回到每条路径自己的 rest（splitOne 是浅拷贝，原值还在 raw 里）
+    if (mismatch.length) {
+        for (let i = 0; i < parts.length; i++) {
+            const p2 = parts[i];
+            if (!p2.device) continue;
+            for (const k of Object.keys(p2.device)) {
+                if (k in device) continue;
+                if (typeof p2.rest === 'object' && p2.rest !== null && !Array.isArray(p2.rest))
+                    p2.rest[k] = raw[i][k];
+            }
+        }
+    }
+
+    const slot = (i) => {
+        const p2 = parts[i];
+        const tail = { timestamp: p2.meta.timestamp || raw[i].timestamp,
+                       path:     p2.meta.path      || raw[i].path || i + 1,
+                       max_path: p2.meta.max_path  || raw[i].max_path };
+        const body = p2.rest;
+        if (Array.isArray(body)) return Object.assign(body, tail);
+        const keys = Object.keys(body).filter(k => !META_KEYS.includes(k));
+        return keys.length ? Object.assign({}, body, tail)
+                           : { path: tail.path, max_path: tail.max_path, timestamp: tail.timestamp };
+    };
+
+    // max_path 是整机属性（路径总数），放 device 里一次，不必每条路径重复
+    if (Object.keys(device).length || maxPath > 0) device.max_path = maxPath;
+    const out = { device, paths: parts.map((_, i) => slot(i)) };
+    if (mismatch.length) out.device_mismatch = mismatch;
+    return out;
 }
 
 // ── Node-RED 注册 ────────────────────────────────────────────────────
@@ -1066,6 +1232,10 @@ module.exports = function(RED) {
         this.host       = config.host       || '192.168.0.100';
         this.port       = parseInt(config.port) || 8193;
         this.cnc_series = config.cnc_series || '16';
+        // 多路径机床的目标路径：1 起；0 或 "all" = 遍历全部路径（由 controller 报的
+        // max_path 决定范围）。默认 1，也就是单路径机的唯一路径。
+        const raw = String(config.path === undefined ? '' : config.path).trim();
+        this.path       = raw === 'all' ? 0 : (Number.isInteger(parseInt(raw, 10)) ? parseInt(raw, 10) : 1);
     }
     RED.nodes.registerType('fanuc-config', FanucConfigNode);
 
@@ -1101,8 +1271,16 @@ module.exports = function(RED) {
 
             node.status({ fill:'blue', shape:'dot', text: fn });
             try {
+                // msg.path 可以覆盖配置里的路径；0 或 "all" 表示遍历全部路径。
+                // 也接受字符串 "all"，免得表单里要填数字。
+                const pick = v => (v === 'all' ? 0 : (Number.isInteger(v) ? v : parseInt(v, 10)));
+                const msgPath = pick(msg.path);
+                const cfgPath = pick(server.path);
+                const path = Number.isInteger(msgPath) && msgPath >= 0
+                    ? msgPath
+                    : (Number.isInteger(cfgPath) && cfgPath >= 0 ? cfgPath : 1);
                 msg.payload = await collect(server.host, server.port, server.cnc_series,
-                                            fn, subtype, params, log);
+                                            fn, subtype, params, log, path);
                 node.status({ fill:'green', shape:'dot', text:'ok' });
                 send(msg);
                 done();

@@ -23,8 +23,8 @@ const check = (label, ok, detail) => {
 const h = s => console.log(`\n${'─'.repeat(76)}\n${s}\n${'─'.repeat(76)}`);
 
 // ── The node, hosted in a minimal Node-RED ────────────────────────────────────
-// `warnings` collects node.warn() calls: the payload has no error channel, so a field
-// that could not be read is reported there instead.
+// `warnings` collects node.warn() calls. A field that could not be read also gets an
+// entry in the payload's additive `errors` object, so a remote consumer can see why.
 const warnings = [];
 const configNode = { host: IP, port: PORT, cnc_series: '16', label: () => `${IP}:${PORT}` };
 let pollNode = null;
@@ -285,12 +285,19 @@ const unsupported = e => /EW_FUNC|EW_NODLL|EW_NOOPT/.test(e && e.message || '');
                        'alarm_status', 'pmc_alarms']) {
         check(`All Data still has ${key}`, key in r, key in r ? 'present' : 'MISSING');
     }
-    // A field that failed must be null — and the payload must carry no error channel.
+    // A field that failed must be null, and the same failure must be visible in the
+    // additive `errors` object (a remote consumer cannot read the Node-RED log).
     // The reason goes to the node log, which this stub collects.
     const nullFields = Object.entries(r)
         .filter(([k, v]) => v === null)
         .map(([k]) => k);
-    check('the payload carries no error channel', !('errors' in r), Object.keys(r).join(','));
+    // `errors` is additive: it is always present and must name exactly the fields that
+    // came back null. A clean poll leaves it empty, so the assertion is set equality,
+    // not "non-empty".
+    check('`errors` names exactly the null fields',
+          !!r.errors && JSON.stringify(Object.keys(r.errors).sort()) ===
+                        JSON.stringify(nullFields.slice().sort()),
+          `errors=${JSON.stringify(Object.keys(r.errors || {}))} null=${JSON.stringify(nullFields)}`);
     check('every null field was reported through the node log',
           nullFields.every(k => warnings.some(w => w.includes(k))),
           `null: ${nullFields.join(',') || '(none)'} | warnings: ${warnings.length}`);

@@ -76,6 +76,9 @@ TARGETS = {
     # cnc_rdprgnum：focas.js 里唯一一个 opcode 背后没有任何采集记录的调用。
     # 64 字节足够容纳任何 ODBPRO 变体；字段落在哪由 dump 直接看。
     'rdprgnum':     (0x001c, 64),
+    # cnc_rdtofsinfo：C 的 ODBTLINF 只有两个 short（4 字节），线上却回 8 字节，
+    # 多出的两个 short 在哪一段就是这个 target 要钉的（见 PROJECT_NOTE.md）。
+    'rdtofsinfo':   (0x000a, 8),
 }
 
 
@@ -271,6 +274,18 @@ def main():
         print('  its own index came from that wire offset. A field whose bytes are not')
         print('  consecutive is padded or reordered - read it off the dump above.')
 
+    elif args.target == 'rdtofsinfo':
+        # ODBTLINF 是 `short ofs_type; short use_no;` —— 4 字节，但线上回 8。
+        # dump 整个 8 字节的 struct buffer，看哪两个 short 被填了。
+        class ODBTLINF(ctypes.Structure):
+            _fields_ = [('ofs_type', ctypes.c_short), ('use_no', ctypes.c_short)]
+        fw.cnc_rdtofsinfo.restype = ctypes.c_short
+        fw.cnc_rdtofsinfo.argtypes = [ctypes.c_ushort, ctypes.POINTER(ODBTLINF)]
+        t = ODBTLINF()
+        print('\ncnc_rdtofsinfo ->', fw.cnc_rdtofsinfo(h, ctypes.byref(t)))
+        print('  ofs_type=%d  use_no=%d' % (t.ofs_type, t.use_no))
+        print('  The stub answered byte i with (i & 0xff): 00 01 02 03 04 05 06 07')
+        print('  So a field reading 0..1 came from wire +0, 2..3 from +2, 4..5 from +4.')
     else:   # spmeter / svmeter
         class LOADELM(ctypes.Structure):
             _fields_ = [('data', ctypes.c_long), ('dec', ctypes.c_short),

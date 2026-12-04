@@ -36,9 +36,19 @@ hardware. Adding them to `verify-decoders-offline.js` with the captured bytes is
 next step, and the fixture bytes are quoted in `docs/PROJECT_NOTE.md`.
 
 End-to-end checks against a real controller (first arg is the IP, defaults documented in each
-script's header):
+script's header). The `verify-*-vs-sdk.js` trio is the strongest tier: it drives `Fwlib64.dll`
+through ctypes and compares the node's payload against the vendor library's own decode in the
+same second, so "the decoder looks plausible" is not accepted as evidence.
 
 ```bash
+node tools/verify-focas-api.js <ip> [port]      # every reader, with cross-checks
+node tools/verify-axes-vs-sdk.js <ip> [port]    # 9 Axes Data sub-types vs the SDK
+node tools/verify-tool-vs-sdk.js <ip> [port]    # tool_life / tool_offsets vs the SDK
+node tools/verify-load.js <ip> [port]           # spindle/servo load selector identity
+node tools/verify-pipeline.js <ip> [port]       # SPEC -> focas.js -> fanuc-focas.js
+node tools/dump-payload.js <ip> [port] [path|all]          # every payload -> logs/
+node tools/time-all-data.js <ip> [port] [path|all] [runs]  # timing -> logs/
+node tools/timing-report.js                                 # logs/ -> a md summary
 node tools/verify-node-load.js <ip> [port]
 node tools/verify-node-axes.js <ip> [port]
 node tools/verify-node-toollife.js <ip> [port]
@@ -139,6 +149,16 @@ request/accepted, `0x0103` **refused** (every session in use — never a network
 A sub-request is a 6-byte command (`c1`, `c2`, `func`) plus five `int32` arguments. A response
 echoes the command, then 6 status bytes, then a 2-byte data length, then the data block.
 `_reqSingle` / `_reqMulti` are the only two request primitives — read them before adding a call.
+
+**The path is the request's `c2` word, not a parameter.** `cnc_setpath` puts no frame on the
+wire — it just makes every later Data-window request carry `c2 = path_no` (measured: path 1 →
+`c1=1 c2=1 func=0x001c`, path 2 → `c1=1 c2=2`). `maxpath_no` is not on the wire either: it
+arrives in the **open handshake reply at +22**, and `cnc_getpath` itself emits nothing. `Focas`
+holds the path per instance and `_reqSingle(c1, null, ...)` uses it; `_reqMulti` sub-commands
+must write `this.path` themselves — that omission once leaked path 1's positions onto path 2.
+`path=all` returns `{ device, paths }`: whole-machine keys once, per-path readings per path, and
+the `device` split is re-checked at runtime so a wrong classification demotes itself instead of
+publishing one silently-wrong copy.
 
 **FOCAS is strictly sequential**: one request in flight per socket. Never `Promise.all` FOCAS
 calls. A controller accepts only ~5 concurrent sessions, so the node serialises its own polls
