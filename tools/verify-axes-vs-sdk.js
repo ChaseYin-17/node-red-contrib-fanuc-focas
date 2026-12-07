@@ -179,11 +179,11 @@ const arr = v => Array.isArray(v) ? v : null;
     check('readspmeter(1) 与 readactspindlespeed 同量', !arr(ours.spSpeed) || !ours.spSpeed.length ||
           near(Math.max(...ours.spSpeed), ours.spindle, 30), S(ours.spSpeed));
 
-    h('3 — servo_load（servo_load_percent vs cnc_rdsvmeter）');
+    h('3 — servo_load（servo_load_percents vs cnc_rdsvmeter）');
     const sv = sdk.svmeter.raw;
     const n = Math.min(sv.length, axes);
     console.log(`  SDK raw (data,dec,unit): ${JSON.stringify(sv.slice(0, n))}`);
-    console.log(`  ours servo_load_percent: ${S(ours.svLoad)}`);
+    console.log(`  ours servo_load_percents: ${S(ours.svLoad)}`);
     check('条数 = 真实轴数', arr(ours.svLoad) && ours.svLoad.length === axes,
           `${ours.svLoad && ours.svLoad.length} vs ${axes}`);
     // SDK 报带符号，我们取绝对值 —— 逐轴比较 |data|
@@ -198,7 +198,7 @@ const arr = v => Array.isArray(v) ? v : null;
     check('SDK 的 unit 报 0 (%), 线上 +4 报 10（不是 LOADELM 的 unit）',
           sv.every(r => r[2] === 0), `SDK units = ${JSON.stringify([...new Set(sv.map(r => r[2]))])}`);
 
-    h('4 — servo_current（servo_load_current_amps vs cnc_rdsvmeter 的安培选择器）');
+    h('4 — servo_current（servo_current_amps vs cnc_rdsvmeter 的安培选择器）');
     console.log(`  ours: ${S(ours.svAmp)}`);
     check('条数 = 真实轴数', arr(ours.svAmp) && ours.svAmp.length === axes,
           `${ours.svAmp && ours.svAmp.length} vs ${axes}`);
@@ -207,7 +207,7 @@ const arr = v => Array.isArray(v) ? v : null;
     console.log(`  · SDK 没有独立的安培调用：cnc_rdaxisdata(cls=2, type=2) 分解成 0x56[3]，` +
                 `与 ours 用同一个选择器，故只能比较形状与量级`);
 
-    h('5 — spindle_load（spindle_load_percent vs cnc_rdspmeter.spload）');
+    h('5 — spindle_load（spindle_load_percents vs cnc_rdspmeter.spload）');
     console.log(`  SDK spmeter(-1).spload: ${JSON.stringify(sdk.spmeter.spload)}`);
     console.log(`  ours readspmeter(0):    ${S(ours.spLoad)}`);
     check('条数 = 主轴数', arr(ours.spLoad) && ours.spLoad.length === sdk.spmeter.num,

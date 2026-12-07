@@ -355,8 +355,8 @@ const mk = () => {
         },
     };
     require(path.join(__dirname, '..', 'fanuc-focas.js'))(RED);
-    const poll = (fn, subtype, params) => new Promise((resolve, reject) => {
-        pollNode._handlers.input({ function: fn, subtype, params },
+    const poll = (fn, subtype, params, path) => new Promise((resolve, reject) => {
+        pollNode._handlers.input({ function: fn, subtype, params, path },
             m => resolve(m.payload), e => (e ? reject(e) : null));
     });
 
@@ -364,6 +364,19 @@ const mk = () => {
     script = [reply('3c 7b 5d 01 56 81 8a 9a be 28 27 89 64 62 c4 fd')];
     r = await poll('machine_id');
     check('the node exposes machine_id', r.cncid === '3c7b5d01-56818a9a-be282789-6462c4fd', r.cncid);
+
+    // status_info2 and the shared mode/run_state/motion labels: All Data no longer
+    // carries machine_state_ext, so this is read through its own function.
+    script = [reply('00 01 00 03 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'),
+              reply('00 00 00 03')];
+    r = await poll('status_info2');
+    check('status_info2 labels mode/run_state/motion like machine_state does',
+          r.mode === 'MEMory' && r.run_state === 'STaRt' && r.motion === 'Moving',
+          `${r.mode}/${r.run_state}/${r.motion}`);
+    check('status_info2 does not leak raw enums for the shared fields',
+          !Number.isInteger(r.mode) && !Number.isInteger(r.run_state) &&
+          !Number.isInteger(r.motion),
+          JSON.stringify([r.mode, r.run_state, r.motion]));
 
     // calendar through the node layer, including the formatted strings.
     script = [reply('07 ea 00 0b 00 0d 20 4d 47 34 30 41'),   // type=0: date, stale tail
@@ -384,12 +397,21 @@ const mk = () => {
     r = await poll('program_memory');
     check('a zero total gives null percent, not 0', r.used_percent === null, r.used_percent);
 
+    // The six reads dropped from All Data keep their own functions.
     // maintenance: remain_percent, and null when total is 0.
     script = [{ len: item.length, data: item }];
     r = await poll('maintenance');
     check('maintenance returns one item with a null percent when total is 0',
           r.items.length === 1 && r.items[0].remain_percent === null,
           JSON.stringify(r.items[0]));
+    script = [reply('00 00 00 14')];
+    r = await poll('sequence_number');
+    check('sequence_number still reads through its own function',
+          r.sequence_number === 20, JSON.stringify(r));
+    script = [reply('00 00 02 85')];
+    r = await poll('block_count');
+    check('block_count still reads through its own function',
+          r.block_count === 645, JSON.stringify(r));
 
     // command: only present records reach the payload.
     script = [reply(
@@ -471,11 +493,11 @@ const mk = () => {
         0x0e2: () => reply('00 01 00 03 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'),
         0x0e1: () => reply('00 00 00 03'),
         // ── software / PMC title ──────────────────────────────────────────────
-        // Both are read by All Data. They are answered as an *empty success* rather
-        // than a well-formed block: this section is about a series that lacks a
-        // function, and the two readers tolerate an empty reply ([] and a blank
-        // title). A malformed shape would throw and put its own name in `errors`,
-        // which would then hide the machine_id degradation being asserted here.
+        // pmc_title is still read by All Data (it names the machine, which cnc_sysinfo
+        // cannot); cnc_rdsyssoft3 no longer is. Both are answered as an *empty success*
+        // rather than a well-formed block, because the reader tolerates an empty reply
+        // ([] and a blank title) while a malformed shape would throw and put its own
+        // name in `errors`, hiding the machine_id degradation asserted below.
         // cnc_rdsyssoft3: `read_num(i16) | all_num(i16)` then records. read_num 0 is
         // the controller saying "no software entries", which the paging loop treats as
         // the end and returns an empty list.
@@ -491,6 +513,7 @@ const mk = () => {
         return f(args);
     };
 
+    sent = [];
     r = await poll('all');
     check('machine_id is null when the series does not have it', r.machine_id === null,
           JSON.stringify(r.machine_id));
@@ -499,45 +522,139 @@ const mk = () => {
     // machine_id is among them and its field is null — not that it is the only one.
     check('errors is present and lists machine_id',
           r.errors && 'machine_id' in r.errors, JSON.stringify(r.errors));
-    check('machine_id is null and the rest of the snapshot survived',
-          r.machine_id === null && r.sequence_number && r.sequence_number.sequence_number === 20,
-          JSON.stringify({ machine_id: r.machine_id, seq: r.sequence_number }));
     check('the reason goes to the node log too',
           warnings.some(w => /machine_id/.test(w) && /EW_FUNC/.test(w)),
           JSON.stringify(warnings));
-    check('the rest of the snapshot still populated: sequence_number 20',
-          r.sequence_number && r.sequence_number.sequence_number === 20,
-          JSON.stringify(r.sequence_number));
-    check('the rest of the snapshot still populated: block_count 645',
-          r.block_count && r.block_count.block_count === 645, JSON.stringify(r.block_count));
+
+    // The six reads removed from All Data on 2026-12-06 each still have their own
+    // function, so no request for them may go out during a full poll: on 16i/18i/21i
+    // cnc_rdcommand does not exist, and block_count / maintenance / statinfo2 /
+    // rdsyssoft3 are series-gated or infrequently-fitted options.
+    const allFuncs = sent.map(s => '0x' + s.c3.toString(16));
+    for (const code of ['0x1d', '0x97', '0xbe', '0x35', '0xe2', '0xe1', '0x1b8'])
+        check(`All Data sends no ${code} request`,
+              allFuncs.indexOf(code) === -1, allFuncs.join(' '));
+    for (const key of ['sequence_number', 'modal_commands', 'maintenance',
+                       'block_count', 'machine_state_ext', 'system_software'])
+        check(`All Data no longer carries ${key}`, !(key in r), Object.keys(r).join(','));
     check('the rest of the snapshot still populated: calendar',
           r.calendar && r.calendar.date === '2026-11-13', JSON.stringify(r.calendar));
-    check('the rest of the snapshot still populated: machine_state_ext',
-          r.machine_state_ext && r.machine_state_ext.mode === 'MEMory' &&
-          r.machine_state_ext.run_state === 'STaRt' &&
-          r.machine_state_ext.motion === 'Moving',
-          JSON.stringify(r.machine_state_ext));
-    // The fields cnc_statinfo also reports must be LABELLED the same way by both
-    // functions, so a flow can read either one. The values are not compared: the two
-    // are separate samples and the machine can move between them.
-    check('machine_state_ext labels mode/run_state/motion like machine_state does',
-          typeof r.machine_state_ext.mode === 'string' &&
-          typeof r.machine_state_ext.run_state === 'string' &&
-          typeof r.machine_state_ext.motion === 'string' &&
-          r.machine_state_ext.mode === r.machine_state.mode,
-          `ext ${r.machine_state_ext.mode}/${r.machine_state_ext.run_state}/${r.machine_state_ext.motion}` +
-          ` vs base ${r.machine_state.mode}/${r.machine_state.run_state}/${r.machine_state.motion}`);
-    check('machine_state_ext does not leak raw enums for the shared fields',
-          !Number.isInteger(r.machine_state_ext.mode) &&
-          !Number.isInteger(r.machine_state_ext.run_state) &&
-          !Number.isInteger(r.machine_state_ext.motion),
-          JSON.stringify([r.machine_state_ext.mode, r.machine_state_ext.run_state,
-                          r.machine_state_ext.motion]));
+    check('the rest of the snapshot still populated: program_memory',
+          r.program_memory && r.program_memory.used_percent === 2.1,
+          JSON.stringify(r.program_memory));
     check('a null field is never confused with an empty one',
-          r.machine_id === null && r.maintenance === null &&
-          r.sequence_number !== null, 'machine_id null, maintenance null, seqnum present');
+          r.machine_id === null && r.calendar !== null,
+          'machine_id null, calendar present');
     check('All Data carries no operator_message field (that read is not implemented)',
           !('operator_message' in r), Object.keys(r).join(','));
+
+    // ── 14. path=all: meta / device / paths ───────────────────────────────────
+    h('14 — path=all puts timestamp and max_path in meta, once');
+    // Two paths, so the split has something to verify. `maxpath` is what connect()
+    // reads off the open handshake at +22; stubbing it is the only way to reach the
+    // path=all branch without a two-path controller.
+    const realConnect = Focas.prototype.connect;
+    Focas.prototype.connect = async function () {
+        await realConnect.call(this);
+        this.maxpath = 2;
+        // `axes` MUST differ per path: it is the one key that is machine-wide in the
+        // header (CONTROLLER_WHOLE) for some fields and per-path in fact. If both paths
+        // report the same count, `controller` is never split key by key and the checks
+        // below cannot tell a correct split from a `controller` that quietly carries
+        // path/max_path into every paths[] entry.
+        this.sysinfo = { ...this.sysinfo, axes: this.path === 2 ? '07' : '05' };
+    };
+
+    // Answer by function code, this time with values that DIFFER per path: the c2
+    // word is the path, so the fixture reads it back out of the request.
+    const byPathFunc = {
+        0x19:  (a, c2) => reply('00 01 00 03 00 01 00 00 00 00 00 00 00 00'),
+        0x8d:  () => reply('00 00 00 00 00 00 00 00'.repeat(33)),
+        0x1c:  (a, c2) => reply(c2 === 2
+                   ? '00 00 07 08 00 00 07 08'          // rdprgnum: 1800 on path 2
+                   : '00 00 03 e8 00 00 03 e8'),          //          1000 on path 1
+        0x06:  () => reply(''),
+        0x23:  () => reply(''),
+        0x1a:  () => reply('00 00 00 00'),
+        0x8010:() => reply('00 00 00 00 00 00 00 00'),
+        0x24:  () => reply('00 00 00 c8 00 0a 00 00'),
+        0x25:  () => reply('00 00 09 c4 00 0a 00 00'),
+        0xa4:  (a, c2) => reply(c2 === 2 ? '00 07' : '00 05'),   // 7 axes vs 5
+        0x89:  (a, c2) => reply(c2 === 2
+                   ? '58 00 6e 10 59 00 6e 10 5a 00 6e 10 42 00 6e 10 58 00 6e 10 59 00 6e 10 5a 00 6e 10'
+                   : '58 00 6e 10 59 00 6e 10 5a 00 6e 10 42 00 6e 10 58 00 6e 10'),
+        0x8a:  () => reply('53 00 6e 10'),
+        0x26:  () => reply('00 00 00 00 00 00 00 00'),
+        0x56:  () => reply('00 00 00 00 00 00 00 00'),
+        0x40:  () => reply('00 00 00 00 00 00 00 00'),
+        0x48:  () => ({ len: 0, error: 6 }),
+        0x4a:  () => ({ len: 0, error: 6 }),
+        0x1c1: () => ({ len: 0, error: 6 }),
+        0x1c4: () => ({ len: 0, error: 6 }),
+        0x0a:  () => ({ len: 0, error: 6 }),
+        0x08:  () => ({ len: 0, error: 6 }),
+        0x0e8: () => ({ len: 0, error: 1 }),
+        0x07:  () => reply('00 00 00 81 00 00 03 70 00 02 bd 2c 00 7e ca fc'),
+        0x45:  (args) => args[0] === 0
+                   ? reply('07 ea 00 0b 00 0d 20 4d 47 34 30 41')
+                   : reply('07 ea 00 0b 00 0d 00 10 00 38 00 23'),
+        0x800b:() => reply('00'.repeat(246)),
+    };
+    const realReq = Focas.prototype._reqSingle;
+    Focas.prototype._reqSingle = async function (c1, c2, c3, ...args) {
+        const f = byPathFunc[c3];
+        if (!f) throw new Error(`path=all made an unexpected request func=0x${c3.toString(16)}`);
+        return f(args, c2 === null || c2 === undefined ? this.path : c2);
+    };
+    // readaxes() is the only caller of _reqMulti (one frame, several sub-commands). Its
+    // reply decode is pinned by section 7's fixtures, so here it only has to answer
+    // non-fatally: an empty reply leaves the position fields null without degrading
+    // the whole axes_data block, which is all this section cares about.
+    const realMulti = Focas.prototype._reqMulti;
+    Focas.prototype._reqMulti = async function () { return { len: 0, data: Buffer.alloc(0) }; };
+
+    const allP = await poll('all', '', '', 0);      // msg.path = 0 → every path
+    check('the payload is { meta, device, paths }',
+          allP && !!allP.meta && !!allP.device && Array.isArray(allP.paths),
+          Object.keys(allP || {}).join(','));
+    check('one paths[] entry per controller-reported path',
+          allP.paths.length === 2, allP.paths.length);
+    // The shape this pins: timestamp and max_path describe the SNAPSHOT, so they live
+    // once in meta and are repeated nowhere else.
+    check('meta carries timestamp and max_path',
+          typeof allP.meta.timestamp === 'string' && allP.meta.max_path === 2,
+          JSON.stringify(allP.meta));
+    check('device does NOT repeat timestamp or max_path',
+          !('timestamp' in allP.device) && !('max_path' in allP.device),
+          Object.keys(allP.device).join(','));
+    check('no paths[] entry repeats timestamp or max_path',
+          allP.paths.every(p => !('timestamp' in p) && !('max_path' in p)),
+          allP.paths.map(p => Object.keys(p).join(',')).join(' | '));
+    check('every paths[] entry still carries its own path number',
+          allP.paths.map(p => p.path).join(',') === '1,2',
+          allP.paths.map(p => p.path).join(','));
+
+    // The split still does its job: identity is machine-wide, everything else stays per
+    // path. `axes` differs (5 vs 7), so it must be split out of `controller` — and
+    // nothing else may follow it into paths[]. A `path` or `max_path` that leaked into
+    // controller lands here and is caught by the last check.
+    check('controller.axes stays per path (5 then 7)',
+          allP.paths[0].controller.axes === 5 && allP.paths[1].controller.axes === 7,
+          JSON.stringify(allP.paths.map(p => p.controller)));
+    check('controller identity is machine-wide',
+          allP.device.controller && allP.device.controller.cnc_type === '31',
+          JSON.stringify(allP.device.controller));
+    check('no paths[].controller carries path or max_path',
+          allP.paths.every(p => !('path' in p.controller) && !('max_path' in p.controller)),
+          JSON.stringify(allP.paths.map(p => p.controller)));
+    check('per-path readings stay in paths[], not device',
+          allP.paths.every(p => p.machine_state && p.axes_data && p.timers && p.active_alarms),
+          allP.paths.map(p => ['machine_state','axes_data','timers','active_alarms']
+              .filter(k => !p[k]).join('/') || 'all present').join(' | '));
+
+    Focas.prototype.connect = realConnect;
+    Focas.prototype._reqSingle = realReq;
+    Focas.prototype._reqMulti = realMulti;
 
     h(failures === 0 ? 'PASS — the tier-1/2 decoders hold against the captured bytes'
                      : `FAIL — ${failures} assertion(s) failed`);

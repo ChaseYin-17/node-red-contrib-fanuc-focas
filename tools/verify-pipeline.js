@@ -177,13 +177,16 @@ const SKIP = /EW_NOOPT|EW_FUNC|EW_NUMBER|EW_ATTRIB|EW_NODLL|EW_PROT|EW_MODE|EW_P
     check('组上限与组数来自 cnc_rdtlinfo / cnc_rdngrp',
           r.max_group > 0 && r.group_count > 0 && r.group_count <= r.max_group,
           `group_count=${r.group_count} <= max_group=${r.max_group}`);
-    // geometry_z 是**定长小数的字符串**（value.toFixed(dec)），不是数字：
-    // 它是给换刀信号做字符串比较用的，保留 dec 位才有意义。
-    check('geometry_z 是定长字符串或 null，且带 offset（null 绝不能被当成 0）',
+    // geometry_z 是一条 `{ offset, value, raw, dec }` 记录（value 是按 dec 的定长字符串），
+    // 或者整个 null。null 绝不能被当成 0：一个解不出 Z 的组不能凭空造出一次换刀。
+    check('geometry_z 是 {offset,value,raw,dec} 记录或 null',
           r.groups.every(g => g.geometry_z === null ||
-              (typeof g.geometry_z === 'string' && /^-?\d+\.\d+$/.test(g.geometry_z) &&
-               typeof g.geometry_z_offset === 'number')),
-          JSON.stringify(r.groups.slice(0, 4).map(g => [g.group, g.geometry_z, g.geometry_z_offset])));
+              (typeof g.geometry_z === 'object' &&
+               typeof g.geometry_z.value === 'string' && /^-?\d+(\.\d+)?$/.test(g.geometry_z.value) &&
+               typeof g.geometry_z.raw === 'number' &&
+               typeof g.geometry_z.dec === 'number' &&
+               typeof g.geometry_z.offset === 'number')),
+          JSON.stringify(r.groups.slice(0, 4).map(g => [g.group, g.geometry_z])));
     check('轮询的第一页是 grp_no 1', r.groups[0] && r.groups[0].group === 1,
           `groups=${r.groups.length}`);
     check('usage_percent 是 0..100 或 null', r.groups.every(g =>

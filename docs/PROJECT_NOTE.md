@@ -1025,6 +1025,13 @@ Measured on the 31i at `10.192.232.189`, 23 groups: all 23 resolved, e.g. group 
 → offset 1 → `"129.965"`. Cost: ~0.9 s for the `cnc_rd2tlifedata` calls plus the shared
 offset-table read.
 
+The payload field is one record per group, `{ offset, value, raw, dec }` (since 2026-12-06):
+`offset` used to be a sibling `geometry_z_offset`, and `raw`/`dec` are carried so a consumer
+can recompute or convert the number without re-reading the offset table. Compare `value`
+for a tool change, not `raw`: `raw` is the same number at the controller's `dec`, so it is
+stable, but `value` is what the README shows and what a flow logs. `null` still means the
+whole record is absent.
+
 Both reads are best effort. No tool-life option, an unreadable offset table, or a machine
 with no Z column leaves the groups' `geometry_z` at `null` and the payload otherwise intact.
 
@@ -1469,10 +1476,86 @@ is the honest result; reporting a swinging, unclamped number as "spindle load %"
 `readspmeter(1)` (speed) is unaffected and still verified: selector 5, equal to `cnc_rdacts`
 on all three machines.
 
-**Consequence for the payload.** `spindle_load_percent` / `spindle_load_percents` on these
-31i machines now read `0`. `README.md` and `fanuc-focas.html` say so, and the API verifier
+## 2026-12-07 — 负载表回到平铺平行数组：`servo_load_percents` / `servo_axes` 等
+
+**决定。** 三个负载类读数改为**数值数组 + 名字数组**，同序同长：
+
+```json
+"servo_load_percents":  [20, 61, …]      "servo_axes":    ["X", "Y", …]
+"servo_current_amps":   [2.67, …]         "servo_axes":    ["X", "Y", …]   ← 同一份
+"spindle_load_percents": [0]              "spindle_names": ["S"]
+```
+
+**为什么推翻了 2026-12-06 的逐轴记录。** 那条记录形状把名字和值绑在一起，好处是
+不会错配；代价是每一项是一个对象，Node-RED 流程里取值要写
+`axes_data.servo_load[2].percent`，而平台侧要的是 `servo_load_percents[2]`。用户选择了
+这种取值的简单性。
+
+**名字丢失的防护仍然保留。** 平行数组的风险是按下标错配，所以节点**宁可不报也不报错
+名的值**：`readaxisnames` 返回的条数少于数值条数时整块降级（抛异常 → All Data 里该
+字段为 `null`），绝不输出 `[20, 61]` 配 `["X"]`。这条断言在
+`verify-node-toollife-offline.js` §6。
+
+**`cnc_rdaxisname` 现在每一轮只读一次（1 次往返，原来 2 次）。** `servo_load_percents`
+与 `servo_current_amps` 共用同一份轴名，按连接缓存在 `focas._axisNames` —— 与
+`_axnum` 缓存同一个理由（轴名在一条连接内不会变）。`All Data` 的往返数因此比 2026-12-06
+又少一次。
+
+**缓存必须在每次调用都校验条数（review 后修正）。** 最初只在填充缓存的那一次校验，返回
+时不再检查。两个表的**值**条数各自受限于回包长度（`_loadReadings` 按 `data.length` 截断），
+所以一个截断的回包会让两个表不等长：后一个调用拿到发起调用时的名字列表，两个数组就
+对不上，而且**没有任何报错**。实测（桩）：`servo_load` 回 3 条、`servo_current` 回 5 条时，
+旧实现发出 `loads=[20,61,11]` 配 `axes=["X","Y","Z","B","X2"]`，`errors: {}`。
+
+现在的做法是每次调用都用调用方自己的 `count` 切片，并在 `fnAxesDataAll` 里再守一道：
+两个伺服数组必须等长，否则整个 `axes_data` 降级为 `null`，原因写进 `errors.axes_data`。
+一个 `servo_axes` 无法同时正确地索引两个不同长度的数组，宁可没数据。
+（单读一个子类型仍然可用：它拿到的名字列表已按自己的长度切好。）
+
+守卫在 `verify-node-toollife-offline.js` §6/§6b：§6 断言报错并点名是哪个表；§6b 用 3/5
+不等长的桩驱动真实的 `all`，断言降级与错误文字。两条都已反向验证（回退修复后失败）。
+
+**改到的地方。** `fnAxesData` 三个 case + 新增 `servoAxisNames`、
+`verify-node-toollife-offline.js` §4/§6、`verify-node-load.js`、`verify-axes-vs-sdk.js`
+标题、`README.md` 两处示例与说明、`fanuc-focas.html` 的 Axes Data 条目、
+`docs/PIPELINE_TEST.md` 字段列。解码器、opcode 都没动。
+
+**未测。** 形状变更由离线 verifier 守；真机的 `verify-node-load.js` 下次跑时要确认新键名。
+
+## 2026-12-06 — 负载表改成逐轴记录（已于 2026-12-07 推翻，保留作为记录）
+
+**当时的决定。** 三个负载类读数都是**一条记录一个轴/主轴**，名字与值在同一个对象里：
+
+```json
+"servo_load":     [ { "name": "X", "percent": 12 }, … ]
+"spindle_load":   [ { "name": "S", "percent": 0  } ]
+"servo_current":  [ { "name": "X", "amps": 1.85 }, … ]
+```
+
+**演变。** 先试过 `{ percents, axes }` 这种命名对象，它解决了“三个平铺键”但不解决
+**两个平行数组**：按下标去对名字仍是错配现场，而错配出来的是一个看着完全合理的
+轴名。名字跟着值走之后，这个失效模式根本不存在。
+`spindle_load_percent`（第一个主轴的标量副本）也一并删了：单主轴机就是一个一元数组，
+而标量与数组在部分失败时会不一致。
+
+**电流为什么单独一条。** 安培与百分比是两个量，合进同一个 `servo_load` 会让人以为
+可以互换。它现在有与两表同形状的 `servo_current`（字段名 `amps`），
+不再是 `servo_load_current_amps` + `servo_load_axes` 这对平行数组。
+
+**改到的地方。** `fnAxesData` 三个 case、`verify-node-toollife-offline.js` §4（新形状 +
+六个旧键必须不存在）、`verify-node-load.js`、`verify-axes-vs-sdk.js` 标题、`README.md`
+两处示例与说明、`fanuc-focas.html` 的 Axes Data 条目、`docs/PIPELINE_TEST.md` 字段列。
+解码器、opcode、名字读取都没动。
+
+**未测。** 没上真机——形状变更由离线 verifier 守。真机的
+`tools/verify-node-load.js` / `verify-axes-vs-sdk.js` 下次跑时要确认新键名存在。
+
 asserts the *shape* (one record per spindle) instead of a plausible magnitude, with the
 controller's answer printed beside it.
+
+> The field names quoted above are the ones that section was written against. On 2026-12-06
+> both meters became an array of `{ name, percent }` records — so the values and the
+> argument above stand, the key names do not. See *负载表改成逐轴记录* above.
 
 **Provenance correction.** The earlier table in this file said `cnc_rdspload = 0x40[0]` and
 `cnc_rdspmaxrpm = 0x40[1]`, which is right, but it also implied `cnc_rdspmeter(type=0)` was
@@ -1488,9 +1571,9 @@ node's own read, and compares all nine sub-types. Three 31i: `.196`, `.190`, `.9
 |---|---|---|
 | `feedrate` | `cnc_rdspeed(-1).actf` (`SPEEDELM`, unit 0 = mm/min) | equal |
 | `spindle_speed` | `cnc_rdspeed(-1).acts` (unit 2 = rpm) | equal |
-| `servo_load` | `cnc_rdsvmeter` (`ODBSVLOAD`) | per-axis equal to the SDK's magnitude |
-| `servo_current` | no separate call — `cnc_rdaxisdata(cls=2,type=2)` decomposes to `0x56[3]`, the same selector the node uses | shape and magnitude only |
-| `spindle_load` | `cnc_rdspmeter(-1).spload` | equal (both `0` on these machines — see above) |
+| `servo_load_percents` | `cnc_rdsvmeter` (`ODBSVLOAD`) | per-axis equal to the SDK's magnitude |
+| `servo_current_amps` | no separate call — `cnc_rdaxisdata(cls=2,type=2)` decomposes to `0x56[3]`, the same selector the node uses | shape and magnitude only |
+| `spindle_load_percents` | `cnc_rdspmeter(-1).spload` | equal (both `0` on these machines — see above) |
 | `abs_pos` | `cnc_rdposition(-1).abs` | per-axis equal |
 | `machine_pos` | `.mach` | per-axis equal |
 | `rel_pos` | `.rel` | per-axis equal |
@@ -1692,17 +1775,22 @@ what the single-path machines use and what every existing flow expects.
 **Path iteration.** `max_path` is now known, so the node can enumerate: Path field `all`
 (or `msg.path = 0` / `"all"`) makes `collect()` first open one connection to learn
 `max_path`, then read **one connection per path** — the path is connection-level state, so it
-cannot be changed mid-session — and return an array of payloads, each carrying `path` and
-`max_path`. Verified on `10.192.233.93` through the real node:
+cannot be changed mid-session. Verified on `10.192.233.93` through the real node:
 
 ```
 config path=1   → {"path":1,"max_path":2,"axes":5, …}
 config path=2   → {"path":2,"max_path":2,"axes":7, …}
-config path=all → [ {"path":1,…}, {"path":2,…} ]
+config path=all → { "meta": {"timestamp","max_path":2}, "device": {…}, "paths": [{…},{…}] }
 ```
 
-One extra open/close per path is the cost. On a single-path machine `all` still returns an
-array (of one), so a flow using `all` should treat the result as a list.
+> The `path=all` shape was revised on 2026-12-07: it used to be a bare array of payloads each
+> carrying `path` and `max_path`, and `max_path` used to live in `device`. Both moved — see
+> *Path comparison on `10.192.233.93`* below for the current contract. The two single-path
+> lines above are unchanged.
+
+One extra open/close per path is the cost. On a single-path machine `all` still returns the
+`{ meta, device, paths }` object with `paths` of length one, so a flow using `all` always
+treats the result as a list.
 
 **A self-correction worth keeping.** The first version of this section claimed the path count
 could not be obtained at all. It was concluded from `cnc_getpath` emitting no frames, without
@@ -1783,19 +1871,28 @@ paths of `10.192.233.93`.
 So the payload is shaped as:
 
 ```json
-{ "device": { "controller": { "cnc_type": "31", … }, "machine_id": {…},
-              "system_software": {…}, "pmc_title": {…}, "program_memory": {…},
-              "maintenance": {…}, "max_path": 2 },
-  "paths": [ { "path": 1, "max_path": 2, "controller": { "axes": 5 }, … },
-             { "path": 2, "max_path": 2, "controller": { "axes": 7 }, … } ] }
+{ "meta": { "timestamp": "2026-12-07T05:42:30.969Z", "max_path": 2 },
+  "device": { "controller": { "cnc_type": "31", … }, "machine_id": {…},
+              "pmc_title": {…}, "program_memory": {…} },
+  "paths": [ { "path": 1, "controller": { "axes": 5 }, … },
+             { "path": 2, "controller": { "axes": 7 }, … } ] }
 ```
 
 | bucket | keys | why |
 |---|---|---|
-| `device` | `machine_id` (`cncid`), `system_software`, `pmc_title`, `program_memory` (capacity), `maintenance`, `max_path` | identical on both paths **and** semantically whole-machine |
+| `meta` | `timestamp`, `max_path` | describes the **snapshot**, not the machine; appears once, repeated nowhere else (moved out of `device` on 2026-12-07) |
+| `device` | `machine_id` (`cncid`), `pmc_title`, `program_memory` (capacity) | identical on both paths **and** semantically whole-machine |
 | `device.controller` | `cnc_type`, `mt_type`, `series`, `version`, `max_axes` | same reason |
 | `paths[].controller` | **`axes`** | 5 on path 1, 7 on path 2 — the object is mixed, which is why the split is per key and not per object |
 | `paths[]` | everything else | differs per path, or the SPEC marks it per-path |
+
+**`timestamp` is one instant for the whole poll.** The paths are read in turn (each opens
+its own connection), so the per-path read times do differ — but the payload is one sample of
+the machine, and handing out two timestamps invites a consumer to compare them, when neither
+says anything about what a field means. `max_path` is likewise a property of the payload
+shape. Both lived in `device` until 2026-12-07, which meant the same two values were copied
+into `device` *and* every `paths[]` entry; `device` is for machine attributes that get
+verified key by key, and a timestamp is not one.
 
 **The split is a hypothesis that the code tests, not an assumption.** `device` is taken from
 path 1 and then compared key by key against every other path; any key that disagrees is
@@ -1804,8 +1901,8 @@ therefore shows up as an extra `device_mismatch` entry plus the key present on e
 as a silently wrong single copy.
 
 A **single-path** read (`path: 1`) is unchanged: the same flat object as before, plus `path` /
-`max_path`. Only `path=all` produces the `{ device, paths }` shape, so existing flows are
-unaffected.
+`max_path` / `timestamp`. Only `path=all` produces the `{ meta, device, paths }` shape, so
+existing flows are unaffected.
 
 Note that three of the "identical on both paths" fields are only *temporarily* identical and
 are therefore **not** in `device`: `machine_state` (`motion`/`mstb` — the SPEC says these are
@@ -1828,6 +1925,12 @@ Logs and full payloads land in `logs/`; `tools/timing-report.js` summarises them
 
 `path=all` is close to double `path=1` because each path opens its own connection and runs
 the full read set — the path is connection-level state, so that cost cannot be shared.
+
+> **Six of those reads left `All Data` on 2026-12-06** (see the section below):
+> `sequence_number`, `modal_commands`, `maintenance`, `block_count`, `machine_state_ext`,
+> `system_software`. The numbers above are the pre-trim baseline and still describe the
+> per-reader costs; the current snapshot is **six round trips shorter per path**, because
+> the frame counts below include them.
 
 ### What was actually optimised (three redundant things, no semantic change)
 
@@ -1922,6 +2025,39 @@ per poll (one per offset type) instead of 8.
 
 Frame counts per `All Data` on `.196` (single path): 65 total, of which `0x08` 4 and
 `0x4d` 19. `geometry_z` still matches `tool_offsets` on all 19 groups after the change.
+
+---
+
+## All Data trimmed to the always-useful fields, 2026-12-06
+
+**Decision.** `sequence_number`, `modal_commands`, `maintenance`, `block_count`,
+`machine_state_ext` and `system_software` are no longer part of `All Data`. Each keeps its
+own single-value Function; nothing about the decoder, the opcode or the reader changed.
+
+| field | why it left |
+|---|---|
+| `modal_commands` | `cnc_rdcommand` (`0x97`) does not exist on 16i/18i/21i → `EW_FUNC` every poll |
+| `machine_state_ext` | `cnc_statinfo2` (`0xe2`+`0xe1`) is 0i-D/F and 30i only, **and** `machine_state` already reports the same mode / run_state / motion |
+| `system_software` | `cnc_rdsyssoft3` (`0x1b8`) is 0i-D/F and 30i only; the content is constant for the life of the software |
+| `maintenance` | `cnc_rdpm_item` (`0xbe`) starts at 16i-B; the ten items move on the hour, not per poll |
+| `block_count` | `cnc_rdblkcount` (`0x35`) needs the *program restarting* option → `EW_NOOPT` when unfitted |
+| `sequence_number` | `cnc_rdseqnum` (`0x1d`) is a progress hint that changes every block |
+
+**Kept**, because each is either always available or genuinely per-poll on a fresh machine:
+`machine_id` (`0x0e8`), `program_memory` (`0x07`), `calendar` (`0x45`), `pmc_title`
+(`0x800b`). `machine_id` still costs a round trip on pre-0i-D machines — that is the
+remaining `EW_FUNC` in an older machine's snapshot, and the reason a mixed fleet should poll
+it as its own function.
+
+The guard is `tools/verify-tier12-offline.js` section 13: it asserts that a full `all` poll
+sends **no** request for `0x1d`, `0x97`, `0xbe`, `0x35`, `0xe2`, `0xe1`, `0x1b8`, and that
+none of those six keys appears in the payload. Removing a field from `All Data` is otherwise
+silent — a reader left behind would keep costing a round trip with nothing to show for it.
+
+**Not in scope, deliberately.** No timing was re-measured: the saving is six requests per
+path, which the 2026-12-04 section already prices per reader. `tools/dump-payload.js` and
+`tools/time-all-data.js` still exercise the six as individual functions, so their cases did
+not have to change.
 
 ---
 

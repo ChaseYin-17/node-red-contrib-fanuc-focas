@@ -50,6 +50,31 @@ const poll = (fn, subtype, params) => new Promise((resolve, reject) => {
         m => resolve(m.payload), e => (e ? reject(e) : null));
 });
 
+// ── Wire-level recorder ───────────────────────────────────────────────────────
+// A field removed from the payload is only half the change: the reader behind it may
+// still be wired up and cost a round trip on every poll. The payload assertion cannot
+// see that, so record the function codes a poll actually sends. Recorders are pushed
+// per poll and popped afterwards, so one measurement cannot leak into the next.
+const wire = [];                        // function codes of the poll being measured
+let    recording = false;
+const _reqSingle0 = Focas.prototype._reqSingle;
+Focas.prototype._reqSingle = async function (c1, c2, c3, ...args) {
+    if (recording) wire.push(c3);
+    return _reqSingle0.call(this, c1, c2, c3, ...args);
+};
+const _reqMulti0 = Focas.prototype._reqMulti;
+Focas.prototype._reqMulti = async function (cmds) {
+    if (recording) for (const b of (cmds || []))
+        wire.push(Buffer.from(b).readUInt16BE(4));
+    return _reqMulti0.call(this, cmds);
+};
+const measure = async (fn, subtype, params) => {
+    wire.length = 0;
+    recording = true;
+    try { return await poll(fn, subtype, params); }
+    finally { recording = false; }
+};
+
 // A read that a given series may not have. EW_FUNC / EW_NODLL is "not on this
 // machine", which is a finding, not a failure of the test.
 const unsupported = e => /EW_FUNC|EW_NODLL|EW_NOOPT/.test(e && e.message || '');
@@ -269,12 +294,24 @@ const unsupported = e => /EW_FUNC|EW_NODLL|EW_NOOPT/.test(e && e.message || '');
     check('an unknown PMC area is rejected', /cannot parse/.test(threw || ''), threw);
 
     // ── All Data ─────────────────────────────────────────────────────────────
-    h('10 — All Data carries the new fields');
-    r = await poll('all');
-    for (const key of ['machine_id', 'machine_state_ext', 'sequence_number',
-                       'modal_commands', 'program_memory', 'maintenance',
-                       'block_count', 'calendar']) {
+    h('10 — All Data carries the trimmed field set');
+    r = await measure('all');
+    for (const key of ['machine_id', 'program_memory', 'calendar', 'pmc_title']) {
         check(`All Data has ${key}`, key in r, key in r ? 'present' : 'MISSING');
+    }
+    // Six reads left All Data on 2026-12-06; each keeps its own function (asserted in
+    // sections 3..8 above), and none may reappear in the snapshot.
+    for (const key of ['machine_state_ext', 'sequence_number', 'modal_commands',
+                       'maintenance', 'block_count', 'system_software']) {
+        check(`All Data no longer carries ${key}`, !(key in r), Object.keys(r).join(','));
+    }
+    // ...and the reader behind each one must stay off the wire, or the round trip is
+    // still paid every poll while the assertion above keeps passing.
+    const wireHex = wire.map(c => '0x' + c.toString(16));
+    for (const code of [0x1d, 0x97, 0xbe, 0x35, 0xe2, 0xe1, 0x1b8]) {
+        check(`All Data sends no 0x${code.toString(16)} request`,
+              wire.indexOf(code) === -1,
+              `${wire.length} requests: ${wireHex.join(' ')}`);
     }
     check('All Data has no operator_message (that read is not implemented)',
           !('operator_message' in r), Object.keys(r).join(','));

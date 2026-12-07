@@ -8,8 +8,8 @@
  *
  * What it guards against:
  *   - a silent null (the old cnc_diagnoss path swallowed EW_FUNC)
- *   - servo_load_percent coming back as a scalar instead of a per-axis array
- *   - the axis/spindle names not lining up with the values
+ *   - servo_load_percents coming back as something other than one value per axis
+ *   - servo_axes not lining up 1:1 with the values
  *   - the Ampere reading (0x56 with the load-current selector) landing on the wrong
  *     axes: an idle machine reports 0 A on every axis, so the axis list is the only
  *     thing here that can fail while the machine is stopped
@@ -60,26 +60,26 @@ function poll(msg) {
     h('CASE 1 — fn = "axes_data", subtype = "servo_load"');
     const sv = (await poll({ subtype: 'servo_load' })).payload;
     console.log(JSON.stringify(sv, null, 2));
-    const svVals  = sv.servo_load_percent;
-    const svNames = sv.servo_load_axes;
-    if (!Array.isArray(svVals))       console.log('  ✗ servo_load_percent must be an ARRAY, got ' + typeof svVals);
+    const svVals  = sv.servo_load_percents;
+    const svNames = sv.servo_axes;
+    if (!Array.isArray(svVals))       console.log('  ✗ servo_load_percents must be an ARRAY, got ' + typeof svVals);
     else if (svVals.length === 0)     console.log('  ⚠ no servo axes reported');
     else                              console.log(`  ✔ ${svVals.length} servo axis reading(s): ${svVals.join(', ')}`);
     if (!Array.isArray(svNames) || svNames.length !== (svVals || []).length)
-        console.log(`  ✗ servo_load_axes (${JSON.stringify(svNames)}) must line up 1:1 with the values`);
+        console.log(`  ✗ servo_axes (${JSON.stringify(svNames)}) must be the same length as the values`);
     else
         console.log(`  ✔ axes ${JSON.stringify(svNames)} line up with the values`);
 
     h('CASE 1b — fn = "axes_data", subtype = "servo_current"');
     const sc = (await poll({ subtype: 'servo_current' })).payload;
     console.log(JSON.stringify(sc, null, 2));
-    const scVals  = sc.servo_load_current_amps;
-    const scNames = sc.servo_load_axes;
-    if (!Array.isArray(scVals))   console.log('  ✗ servo_load_current_amps must be an ARRAY, got ' + typeof scVals);
+    const scVals  = sc.servo_current_amps;
+    const scNames = sc.servo_axes;
+    if (!Array.isArray(scVals))   console.log('  ✗ servo_current_amps must be an ARRAY, got ' + typeof scVals);
     else if (scVals.length === 0) console.log('  ⚠ no servo axes reported');
     else                          console.log(`  ✔ ${scVals.length} axis current reading(s): ${scVals.join(', ')} A`);
     if (!Array.isArray(scNames) || scNames.length !== (scVals || []).length)
-        console.log(`  ✗ servo_load_axes (${JSON.stringify(scNames)}) must line up 1:1 with the values`);
+        console.log(`  ✗ servo_axes must be the same length as the amps`);
     else
         console.log(`  ✔ axes ${JSON.stringify(scNames)} line up with the values`);
     // The two meters read the same axes through the same opcode, so an idle machine
@@ -93,11 +93,15 @@ function poll(msg) {
     h('CASE 2 — fn = "axes_data", subtype = "spindle_load"');
     const sp = (await poll({ subtype: 'spindle_load' })).payload;
     console.log(JSON.stringify(sp, null, 2));
-    if (Array.isArray(sp.spindle_load_percents) && sp.spindle_load_percents.length)
-        console.log(`  ✔ ${sp.spindle_load_percents.length} spindle reading(s): ${sp.spindle_load_percents.join(', ')}`);
+    const spVals  = sp.spindle_load_percents;
+    const spNames = sp.spindle_names;
+    if (Array.isArray(spVals) && spVals.length)
+        console.log(`  ✔ ${spVals.length} spindle reading(s): ${spVals.join(', ')}`);
     else console.log('  ⚠ no spindle readings');
-    if (sp.spindle_load_percent === null)
-        console.log('  ⚠ scalar spindle_load_percent is null while percents is ' + JSON.stringify(sp.spindle_load_percents));
+    if (!Array.isArray(spNames) || spNames.length !== (spVals || []).length)
+        console.log(`  ✗ spindle_names (${JSON.stringify(spNames)}) must be the same length as the values`);
+    else
+        console.log(`  ✔ spindles ${JSON.stringify(spNames)} line up with the values`);
 
     h('CASE 3 — raw Focas API, types the vendor library accepts');
     const { Focas } = require('../focas');

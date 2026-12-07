@@ -110,10 +110,10 @@ collect(ip, port, series, fn, ...)
 | `cnc_rdactspdspeed` | `0x25` | 1 | `number 1800` | `actual_spindle_rpm` |
 | `cnc_rdaxisnum` | `0xa4` | 7 | `number 5` | 各数组的边界 |
 | `cnc_rddynamic2` | `0x26` | 4 | `{ABS:[5]}` | `axes_data` |
-| `cnc_rdsvmeter` | `0x56` | 2 | `[5]`（% 与 A 各一次） | `servo_load_percent`, `servo_load_current_amps` |
-| `cnc_rdaxisname` | `0x89` | 2 | `[5]` | `servo_load_axes` |
-| `cnc_rdspmeter` | `0x40` | 1 | `[1]` | `spindle_load_percent` |
-| `cnc_rdspdlname` | `0x8a` | 1 | `[1]` | `spindle_load_names` |
+| `cnc_rdsvmeter` | `0x56` | 2 | `[5]`（% 与 A 各一次） | `servo_load_percents`, `servo_current_amps` |
+| `cnc_rdaxisname` | `0x89` | 1 | `[5]`（按连接缓存） | `servo_axes` |
+| `cnc_rdspmeter` | `0x40` | 1 | `[1]` | `spindle_load_percents` |
+| `cnc_rdspdlname` | `0x8a` | 1 | `[1]` | `spindle_names` |
 | `cnc_rdtlinfo` | `0x1c4` | 1 | `{max_group,max_tool,max_minute,max_cycle}` | `tool_life` |
 | `cnc_rdngrp` | `0x4a` | 1 | `number 19` | `tool_life.group_count` |
 | `cnc_rdusegrpid` | `0x48` | 1 | `{next,use,slct}` | `using_group` 等 |
@@ -234,13 +234,15 @@ read2tlifedata(1..17,22,23) → 19 次，每组一次
 
 ```
 group_count=19  max_group=256  using=3  next=null  selected=3  most_used=2
-geometry_z: [[1,"130.372"],[2,"138.048"],[3,"98.968"],[4,"116.861"]]
+geometry_z: [[1,{offset:1,value:"130.372",raw:130372,dec:3}],[2,{offset:2,value:"138.048",raw:138048,dec:3}],…]
 usage_percent: [[1,41.87],[2,42.08],[3,2.35]]
 ```
 
-**`geometry_z` 是定长小数的字符串，不是数字** —— 它是 `value.value.toFixed(value.dec)`
-的结果（`130.372`）。给换刀信号做字符串比较时，定长才有意义。而 `null` 必须保持
-`null`：平台只凭这个值变化推断换刀，把 `null` 当 `0` 会**每轮都凭空造一次换刀**。
+**`geometry_z` 是 `{ offset, value, raw, dec }` 记录**，不是裸数字也不是裸字符串。
+`value` 是按 `dec` 的定长字符串（`130.372`）——给换刀信号做字符串比较时，定长才有意义；
+`offset` 是这条读数从哪个补偿号来（原本是单独的 `geometry_z_offset`）；`raw`/`dec` 留着
+重算，不必回头再查偏置表。而 `null` 必须保持 `null`：平台只凭这个值变化推断换刀，
+把 `null` 当 `0` 会**每轮都凭空造一次换刀**。
 
 `most_used_group=2` 来自 `pickMostUsedGroup`，它读的是 `usage_percent`；一个设了寿命但
 从未用过的组停在 0%，不会被评为“最常用”。
@@ -315,7 +317,7 @@ long = raw[0] | raw[1]<<8 | raw[2]<<16 | raw[3]<<24
 | 偏移编号从 0 起 | 第一条是 `number: 0` |
 | 轴键集合正确 | `["1","2","3","4","5"]`，不是长度 |
 | 组上限与组数 | `19 <= max_group 256`，来自 `rdngrp` 与 `rdtlinfo` |
-| `geometry_z` 类型 | 定长字符串 + offset，`null` 语义未被破坏 |
+| `geometry_z` 类型 | `{offset,value,raw,dec}` 记录，`null` 语义未被破坏 |
 | 分页从第 1 页起 | `groups[0].group === 1` |
 | `usage_percent` 域 | 全部在 `0..100` |
 | PMC 宽值拼装 | `D100:word = 0x0522`，与字节读自洽 |

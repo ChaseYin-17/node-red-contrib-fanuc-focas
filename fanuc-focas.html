@@ -270,16 +270,23 @@
     (<code>c2=1</code> for path 1, <code>c2=2</code> for path 2), captured from the vendor
     library on 2026-12-04.</p>
     <p>The config node's <strong>Path</strong> field selects one path (<code>1</code>, the
-    default), or <code>all</code> to read every path. Every payload carries
-    <code>path</code> and <code>max_path</code>, so readings can be told apart.</p>
+    default), or <code>all</code> to read every path. A single-path payload carries
+    <code>timestamp</code>, <code>path</code> and <code>max_path</code> next to the fields,
+    so readings can be told apart.</p>
     <p>With <code>all</code>, the payload is split into machine-wide facts and per-path
     readings, so nothing whole-machine is repeated once per path:</p>
     <pre>{
+  "meta": { "timestamp": "2026-12-07T05:37:12.274Z", "max_path": 2 },
   "device": { "controller": { "cnc_type": "31", … },
-              "machine_id": { "cncid": "…" }, "pmc_title": { … }, "max_path": 2 },
-  "paths": [ { "path": 1, "max_path": 2, "controller": { "axes": 5 }, … },
-             { "path": 2, "max_path": 2, "controller": { "axes": 7 }, … } ]
+              "machine_id": { "cncid": "…" }, "pmc_title": { … } },
+  "paths": [ { "path": 1, "controller": { "axes": 5 }, … },
+             { "path": 2, "controller": { "axes": 7 }, … } ]
 }</pre>
+    <p><code>meta.timestamp</code> is one instant for the whole poll and
+    <code>meta.max_path</code> is the path count — both describe the snapshot rather than
+    the machine, so they appear once in <code>meta</code> and are never repeated inside
+    <code>device</code> or a <code>paths[]</code> entry. The paths are read in turn, but the
+    payload is one sample, so there is no per-path time to compare.</p>
     <p><code>device</code> is compared key by key across every path; a key that differs is
     moved back into <code>paths[]</code> and listed in <code>device_mismatch</code>.</p>
     <p><code>msg.path</code> overrides the configured path for a single message
@@ -290,7 +297,12 @@
 
     <h3>Function</h3>
     <dl class="message-properties">
-        <dt>All Data</dt><dd>Full combined payload (controller, state, timers, program, alarms)</dd>
+        <dt>All Data</dt><dd>Full combined payload (controller, state, timers, program, alarms).
+            Six series-gated or infrequently-fitted reads are <strong>not</strong> in it —
+            <em>Sequence Number</em>, <em>Modal / Commanded F,S,T</em>,
+            <em>Maintenance Items</em>, <em>Block Counter</em>,
+            <em>Status Info (extended)</em> and <em>System Software</em> — because each would
+            cost a round trip on every poll. Poll them as their own functions.</dd>
         <dt>Status Info</dt><dd>mode, run_state, motion, alarm, emergency, edit.
             <code>motion</code> is <code>Stopped</code> / <code>Moving</code> /
             <code>Dwelling</code> / <code>Waiting</code>; <code>mstb</code> is
@@ -300,13 +312,19 @@
             <code>max_axes</code> is the maximum the CNC can control.</dd>
         <dt>Timers</dt><dd>power_on, auto_operation, cutting, cycle — with total_seconds and formatted</dd>
         <dt>Axes Data</dt><dd>Position, servo/spindle load, feedrate — select sub-type.
-            Servo load returns one value per axis (<code>servo_load_percent</code>, array) alongside
-            <code>servo_load_axes</code>; servo load current returns the same axes in Ampere
-            (<code>servo_load_current_amps</code>); spindle load returns
-            <code>spindle_load_percent</code> (first spindle) with <code>spindle_load_percents</code>
-            and <code>spindle_load_names</code>. Note <code>spindle_load_percent</code> is whatever the
-            controller answers for the load selector — the 31i machines this was verified on answer
-            <code>0</code>. Spindle <em>speed</em> (<code>actual_spindle_rpm</code>) is verified.</dd>
+            <em>Servo load</em> returns <code>servo_load_percents</code> — one number per
+            servo axis — with <code>servo_axes</code> holding the axis names in the same
+            order.
+            <em>Servo load current</em> returns the same axes in Ampere as
+            <code>servo_current_amps</code>, alongside the same <code>servo_axes</code>.
+            <em>Spindle load</em> returns <code>spindle_load_percents</code> with
+            <code>spindle_names</code>, one entry per spindle. Values and names are always
+            the same length, so index them together. In <em>All Data</em> the two servo
+            arrays share one <code>servo_axes</code>, so a truncated reply on one meter
+            nulls the whole <code>axes_data</code> instead of publishing a mismatch. Note the
+            percents are whatever the controller answers for the load selector — the 31i
+            machines this was verified on answer <code>0</code>.
+            Spindle <em>speed</em> (<code>actual_spindle_rpm</code>) is verified.</dd>
         <dt>Parameters</dt><dd>Raw parameter values by number</dd>
         <dt>Program Number</dt><dd>Running and main program numbers with comments</dd>
         <dt>Part Count</dt><dd>Required and lifetime total parts</dd>
@@ -327,7 +345,10 @@
             offsets. Needs the CNC's tool compensation option; without it the controller
             answers <code>EW_NOOPT</code>.</dd>
         <dt>Alarm Messages</dt><dd>Active alarms with type, code, axis, text. Message text is
-            capped at 32 characters by <code>cnc_rdalmmsg</code> on every series.</dd>
+            capped at 32 characters by <code>cnc_rdalmmsg</code> on every series. The payload
+            is an array with the poll <code>timestamp</code> attached as a property; under
+            <code>path=all</code> each <code>paths[]</code> entry is that array plus
+            <code>path</code>, and the time is <code>meta.timestamp</code>.</dd>
         <dt>Alarm Status</dt><dd>The alarm <em>status word</em> (<code>status</code>) plus the
             set bits decoded (<code>bits</code>: bit number and its per-series label). Cheaper
             than the messages and can be set with nothing in <em>Alarm Messages</em> to match
@@ -438,6 +459,15 @@ K0.0            one bit of K0</pre>
        <code>errors</code>, so it never blanks the rest of the snapshot — but on an older
        machine it costs a round trip per poll. Use the individual functions for a mixed
        fleet.</p>
+    <p><strong>Six reads are deliberately outside All Data</strong>: <em>Sequence Number</em>,
+       <em>Modal / Commanded F,S,T</em>, <em>Maintenance Items</em>, <em>Block Counter</em>,
+       <em>Status Info (extended)</em> and <em>System Software</em>. Each one still has its
+       own function, so poll it directly — that keeps a full snapshot free of the round
+       trips, and a mixed fleet free of the warnings, that a series-gated or
+       infrequently-fitted option would otherwise add to every cycle.
+       <code>machine_state</code> already carries the run state that
+       <em>Status Info (extended)</em> duplicates; <code>system_software</code> is static for
+       the life of the software, so read it once at commissioning.</p>
 
     <h3>Failures</h3>
     <p>A field that could not be read is <code>null</code>, the reason appears in the Node-RED

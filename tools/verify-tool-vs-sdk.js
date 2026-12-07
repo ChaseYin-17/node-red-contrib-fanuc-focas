@@ -299,20 +299,22 @@ const poll = (fn, subtype = '', params = '') => new Promise((resolve, reject) =>
 
         h('5 — Tool Life：cnc_rd2tlifedata 与 geometry_z');
         let gbad = [];
+        // 先读一次偏置表，不在循环里每轮再读（SDK 那边也一样是同一张表）。
+        const o = await poll('tool_offsets');
         for (const g of life.groups.slice(0, 12)) {
             const s = sdk.tlifedata[String(g.group)];
             if (!s) continue;
             if (s.ret !== 0) { gbad.push(`g${g.group} SDK ${ew(s.ret)}`); continue; }
-            if ((g.geometry_z_offset ?? null) !== (s.h_code > 0 ? s.h_code : s.tool_num))
-                gbad.push(`g${g.group} offset ${g.geometry_z_offset}/${s.h_code > 0 ? s.h_code : s.tool_num}`);
+            const wantOffset = s.h_code > 0 ? s.h_code : s.tool_num;
+            if (((g.geometry_z && g.geometry_z.offset) ?? null) !== wantOffset)
+                gbad.push(`g${g.group} offset ${g.geometry_z && g.geometry_z.offset}/${wantOffset}`);
             // geometry_z 必须能在 SDK 的单读偏置表里找到同一个号
-            if (g.geometry_z !== null && g.geometry_z_offset) {
-                const o = await poll('tool_offsets');
-                const row = o && o.offsets && o.offsets[g.geometry_z_offset - 1];
+            if (g.geometry_z) {
+                const row = o && o.offsets && o.offsets[g.geometry_z.offset - 1];
                 const z = row && row.values && row.values[3];
-                if (!z) gbad.push(`g${g.group} Z 偏置号 ${g.geometry_z_offset} 在表里找不到`);
-                else if (g.geometry_z !== z.value.toFixed(z.dec))
-                    gbad.push(`g${g.group} geometry_z ${g.geometry_z} vs ${z.value.toFixed(z.dec)}`);
+                if (!z) gbad.push(`g${g.group} Z 偏置号 ${g.geometry_z.offset} 在表里找不到`);
+                else if (g.geometry_z.value !== z.value.toFixed(z.dec))
+                    gbad.push(`g${g.group} geometry_z ${g.geometry_z.value} vs ${z.value.toFixed(z.dec)}`);
             }
         }
         check('geometry_z 的补偿号取 h_code/tool_num，且值等于偏置表里的 Z 几何',

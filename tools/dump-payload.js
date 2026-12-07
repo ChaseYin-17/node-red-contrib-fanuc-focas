@@ -158,10 +158,10 @@ const CASES = [
 // 一行概览：形状 + 关键字段，日志里看这个就够，细节在 JSON 里。
 function summarize(p) {
     if (p === null || p === undefined) return String(p);
-    // path=all 的形状：{ device, paths:[…] }
+    // path=all 的形状：{ meta, device, paths:[…] }
     if (typeof p === 'object' && !Array.isArray(p) && p.device && Array.isArray(p.paths)) {
         const dk = Object.keys(p.device);
-        return `paths[${p.paths.length}] device{${dk.join(',')}}` +
+        return `paths[${p.paths.length}] meta{${Object.keys(p.meta || {}).join(',')}} device{${dk.join(',')}}` +
                (p.device_mismatch ? ` MISMATCH ${p.device_mismatch.join(',')}` : '');
     }
     if (Array.isArray(p)) {

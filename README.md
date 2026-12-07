@@ -67,7 +67,7 @@ npm install node-red-contrib-fanuc-focas
 
 | Function | Description | `msg.payload` fields |
 |----------|-------------|----------------------|
-| **All Data** | Full combined snapshot | `controller`, `machine_id`, `machine_state`, `machine_state_ext`, `active_program`, `sequence_number`, `modal_commands`, `program_memory`, `maintenance`, `block_count`, `calendar`, `system_software`, `pmc_title`, `timers`, `part_count`, `feedrate_spindle`, `axes_data`, `tool_life`, `tool_offsets`, `active_alarms`, `alarm_status`, `pmc_alarms`, `errors` |
+| **All Data** | Full combined snapshot | `controller`, `machine_id`, `machine_state`, `active_program`, `program_memory`, `calendar`, `pmc_title`, `timers`, `part_count`, `feedrate_spindle`, `axes_data`, `tool_life`, `tool_offsets`, `active_alarms`, `alarm_status`, `pmc_alarms`, `errors` |
 | **Status Info** | Machine run state | `mode`, `run_state`, `motion`, `mstb`, `emergency`, `alarm`, `edit` |
 | **System Info** | Controller identity | `cnc_type`, `mt_type`, `series`, `version`, `axes`, `max_axes` |
 
@@ -130,32 +130,45 @@ nothing else:
 ### Load meters
 
 Both load meters are read with their own FOCAS functions — `cnc_rdsvmeter` and
-`cnc_rdspmeter` — not from diagnostic data. Both return **one value per axis or spindle**,
-read back as arrays alongside the names they belong to:
+`cnc_rdspmeter` — not from diagnostic data. Each returns **one value per axis or spindle**,
+and the names are kept in a parallel array beside it:
 
 ```json
 {
-  "servo_load_percent": [12, 7, 31],
-  "servo_load_axes": ["X", "Y", "Z"]
+  "servo_load_percents": [12, 7, 31],
+  "servo_axes": ["X", "Y", "Z"]
 }
 ```
 
 ```json
 {
-  "spindle_load_percent": 0,
   "spindle_load_percents": [0],
-  "spindle_load_names": ["S"]
+  "spindle_names": ["S"]
 }
 ```
 
 Every payload also carries `path` (the FOCAS path it was read on) alongside `timestamp`;
 on a single-path controller it is `1`.
 
-`servo_load_percent` is an **array, one entry per servo axis**, in the same order as
-`servo_load_axes`. For the spindle the scalar `spindle_load_percent` is the first spindle,
-so a single-spindle flow needs no change, while `spindle_load_percents` carries all of them.
+`servo_load_percents` and `spindle_load_percents` are **arrays holding one number per axis /
+spindle**, each with a name list of the same length and order: entry `i` of the values
+belongs to `servo_axes[i]` / `spindle_names[i]`. A number alone is not enough to act on —
+`[12, 7, 31]` does not say which axis is at 31 %.
 
-> **`spindle_load_percent` is the controller's answer, and on the 31i machines here it is
+> **Index them together, and read the names first.** A pair of arrays is the shape a Node-RED
+> flow consumes most easily (`sv.servo_load_percents[2]`), but nothing inside the payload
+> links the two lists. The node therefore refuses to publish a reading it cannot name: if the
+> controller answers fewer names than values, the whole meter degrades to `null` rather than
+> emitting an unnamed number.
+>
+> **`servo_load_percents` and `servo_current_amps` must be the same length.** They share one
+> `servo_axes`, so a controller that returns a truncated reply for one meter and a full reply
+> for the other cannot be represented: index 3 would name a different axis in each list. In
+> that case `All Data` sets `axes_data` to `null` and records the reason under
+> `errors.axes_data` — a single `Axes Data` poll of each sub-type still works, because each
+> one slices the names to its own length.
+
+> **`spindle_load_percents` is the controller's answer, and on the 31i machines here it is
 > `0`.** `cnc_rdspmeter(type=0)` sends selector `4` on the wire and those controllers return
 > 0 there; `0x40[0]` (the selector `cnc_rdspload` uses) returns a different, unclamped number
 > in the 0..180 range that swings on a stable cut and stays ~150 at an idle spindle, so it is
@@ -178,12 +191,12 @@ so a single-spindle flow needs no change, while `spindle_load_percents` carries 
 > as padding (the spindle label appears as ASCII, e.g. `G40A`), so the controller's spindle
 > count — not the payload length — bounds the read.
 
-Selecting **Servo load current** reads the same axes in Ampere:
+Selecting **Servo load current** reads the same axes in Ampere, sharing `servo_axes`:
 
 ```json
 {
-  "servo_load_current_amps": [1.85, 0.42, 3.07],
-  "servo_load_axes": ["X", "Y", "Z"]
+  "servo_current_amps": [1.85, 0.42, 3.07],
+  "servo_axes": ["X", "Y", "Z"]
 }
 ```
 
@@ -239,6 +252,10 @@ numeric category:
 When **Function** is `Alarm Messages` the payload is an **array**, with the poll timestamp
 attached as a property (not visible when the array is JSON-serialised). Other functions return
 an object containing `timestamp`.
+
+On a multi-path controller read with `path=all`, the alarm arrays are `paths[]` entries: each
+one is the array itself plus a `path` property, and the poll time is `meta.timestamp` — not a
+per-path property, because the whole payload is one sample.
 
 ### Alarm status
 
@@ -308,8 +325,7 @@ plus the group the machine is currently working through.
       "unit": "count",
       "in_use": false,
       "life_rest_raw": 0,
-      "geometry_z": "129.965",
-      "geometry_z_offset": 1
+      "geometry_z": { "offset": 1, "value": "129.965", "raw": 129965, "dec": 3 }
     }
   ],
   "most_used_group": 1,
@@ -323,13 +339,18 @@ plus the group the machine is currently working through.
 > group's current tool with `cnc_rd2tlifedata` (`h_code`, falling back to `tool_num`), look
 > that number up in the tool offset table (`cnc_rdtofsr`), and take the column labelled
 > `tool length geometry` (M series) or `Z geometry` (T series) — by **label**, because the
-> type number differs per machine. `geometry_z_offset` records which offset number it came
-> from, for troubleshooting.
+> type number differs per machine.
+>
+> The record is `{ offset, value, raw, dec }`: `offset` is the compensation number it came
+> from (it used to be a separate `geometry_z_offset` field), `value` is the formatted string
+> at the controller's `dec`, and `raw`/`dec` are kept so the number can be recomputed or
+> converted without going back to the offset table. Compare `value` — a string — rather than
+> `raw` when detecting a tool change, so two different `dec` settings of the same machine
+> are not read as two different tools.
 >
 > **`geometry_z: null` means "not read this round", not "zero".** That happens when the
 > group has no current tool (`EW_NUMBER`), the offset number is not in the table, or the
-> machine has no Z geometry column. A consumer must keep the previous value in that case;
-> treating it as `"0"` would invent a tool change on the next poll. This is the same rule
+> machine has no Z geometry column. A consumer must keep the previous value in that case;> treating it as `"0"` would invent a tool change on the next poll. This is the same rule
 > the platform's `ToolLifeGroupDto.GeometryZ` documents.
 >
 > Both reads behind it are **best effort and read-only**: without a tool-life option, or with
@@ -493,6 +514,9 @@ their enums differ per series and nothing here interprets them.
 > `registered_programs: 0` on a machine with 129 programs registered.
 
 ### Sequence Number and Block Counter
+
+Neither is in **All Data** any more (see *What All Data does not read*); poll the
+*Sequence Number* / *Block Counter* functions instead.
 
 `sequence_number` is the N number of the block being executed. A program with no N
 numbers leaves it at the last one it saw, so treat it as a progress hint, not an exact
@@ -704,6 +728,26 @@ becomes a `null` field plus an `errors` entry, so it never blanks the rest of th
 snapshot — but on an older machine it costs a round trip per poll. Use the individual
 functions for a mixed fleet.
 
+### What All Data does not read
+
+Six reads have their own function but are **deliberately absent from `All Data`**, because
+each costs a round trip on every poll for a value that is series-gated or infrequently
+fitted:
+
+| Field | Function | Why it is not in All Data |
+|---|---|---|
+| `sequence_number` | Sequence Number | a progress hint, changes every block |
+| `modal_commands` | Modal / Commanded F,S,T | `cnc_rdcommand` does not exist on 16i/18i/21i |
+| `maintenance` | Maintenance Items | 16i-B and later; items change on the hour, not per poll |
+| `block_count` | Block Counter | needs the *program restarting* option |
+| `machine_state_ext` | Status Info (extended) | 0i-D/F and 30i only; `machine_state` already carries the run state |
+| `system_software` | System Software | static for the life of the software; one read at commissioning |
+
+Reading one of them costs one function call and one session round trip. A flow that wants
+them every cycle should poll them explicitly rather than pay for them in every snapshot,
+and on a mixed fleet (some series lacking `cnc_rdcommand`/`cnc_statinfo2`) that is also
+fewer `EW_FUNC` warnings to sift.
+
 ### Partial failures — All Data
 
 `All Data` reads every field independently, so one failing function degrades **only that field**
@@ -804,12 +848,11 @@ The rules are otherwise unchanged:
     "machine_position": { "REF": [0, 0, 0] },
     "relative_position": { "REL": [0, 0, 0] },
     "distance_to_go": { "DIST": [0, 0, 0] },
-    "servo_load_percent": [12, 7, 31],
-    "servo_load_axes": ["X", "Y", "Z"],
-    "spindle_load_percent": 0,
+    "servo_load_percents": [12, 7, 31],
+    "servo_axes": ["X", "Y", "Z"],
     "spindle_load_percents": [0],
-    "spindle_load_names": ["S"],
-    "servo_load_current_amps": [1.85, 0.42, 3.07]
+    "spindle_names": ["S"],
+    "servo_current_amps": [1.85, 0.42, 3.07]
   },
   "tool_life": {
     "group_count": 3,
@@ -945,23 +988,28 @@ repeated once per path:
 
 ```json
 {
+  "meta": { "timestamp": "2026-12-07T05:37:12.274Z", "max_path": 2 },
   "device": {
     "controller": { "cnc_type": "31", "mt_type": "TT", "series": "G413", "version": "70.0", "max_axes": 32 },
     "machine_id": { "cncid": "3c7b5d01-…" },
-    "system_software": { … }, "pmc_title": { … },
-    "program_memory": { … }, "maintenance": { … },
-    "max_path": 2
+    "pmc_title": { … }, "program_memory": { … }
   },
   "paths": [
-    { "path": 1, "max_path": 2, "controller": { "axes": 5 },  "active_program": { "main_program": "O453" }, … },
-    { "path": 2, "max_path": 2, "controller": { "axes": 7 },  "active_program": { "main_program": "O1453" }, … }
+    { "path": 1, "controller": { "axes": 5 },  "active_program": { "main_program": "O453" },  … },
+    { "path": 2, "controller": { "axes": 7 },  "active_program": { "main_program": "O1453" }, … }
   ]
 }
 ```
 
+`meta` carries the two facts that describe the **snapshot**, not the machine: `timestamp`
+(one instant for the whole poll — the paths are read in turn, but the payload is one sample,
+so a per-path timestamp would invite a comparison that decides nothing) and `max_path` (the
+path count). They appear once, in `meta`; neither `device` nor any `paths[]` entry repeats
+them.
+
 `device` holds only what is identical on every path **and** whole-machine by nature —
-`cncid`, CNC type/series/version, software list, PMC title, program-memory capacity,
-maintenance items. Note `axes` stays in `paths[].controller`: it is 5 on one path and 7 on
+`cncid`, CNC type/series/version, PMC title, program-memory capacity. Note `axes` stays in
+`paths[].controller`: it is 5 on one path and 7 on
 the other.
 
 Because "identical on both paths" is a hypothesis, the code checks it: `device` is compared

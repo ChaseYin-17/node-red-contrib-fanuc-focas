@@ -176,6 +176,10 @@ async function fnSystemInfo(focas) {
     // `axes` 是**当前**受控轴数（ASCII，例如 "05"），不是 max_axis。
     // cnc_sysinfo.xml 两者都写了：max_axis 是这个 CNC 能控制的上限，axes 是现在
     // 控制多少个。把 max_axis 当成 `axes` 报，会在 5 轴机器上报 32。
+    //
+    // 这里**不再**输出 `path` / `max_path`：它们是载荷元信息，由 collectPath 统一挂到
+    // 顶层（`path=all` 时进 `meta`，单路径时与其它字段同层），不是 CNC 的型号属性。
+    // 重复一份会让 "controller" 在 device 与 paths 之间同时出现两套路径号。
     const cur = parseInt(String(si.axes || '').trim(), 10);
     return {
         cnc_type: si.cnctype.trim(),
@@ -184,9 +188,6 @@ async function fnSystemInfo(focas) {
         version:  si.version.trim(),
         axes:     Number.isNaN(cur) ? null : cur,
         max_axes: si.maxaxis,
-        // 控制器报的路径总数（open 应答 +22）。1 = 单路径机。
-        max_path: focas.maxpath,
-        path:     focas.path,
     };
 }
 
@@ -249,6 +250,10 @@ function makeToolGroup(g, usingGroup) {
         unit:          g.count_type === 1 ? 'minute' : 'count',
         in_use:        usingGroup === g.grp_no,
         life_rest_raw: g.life_rest,
+        // 显式 null，而不是“等 attachGeometryZ 解出来才出现”：README 承诺的语义是
+        // null = 本轮没读到。缺席的键在 JSON 里与 null 看起来一样，但在 JS 里
+        // `=== null` 判不出来 —— 两种“没读到”不该长得不一样。
+        geometry_z:    null,
     };
 }
 
@@ -380,8 +385,12 @@ async function attachGeometryZ(focas, groups, log) {
         const rec = entry.values[zType.type];
         if (!rec || rec.raw === null || rec.raw === undefined) continue;
 
-        group.geometry_z = rec.value.toFixed(rec.dec);
-        group.geometry_z_offset = number;
+        group.geometry_z = {
+            offset: number,
+            value:  rec.value.toFixed(rec.dec),   // 字符串：dec=0 时 "127733"，不是 "127733.0"
+            raw:    rec.raw,
+            dec:    rec.dec,
+        };
     }
 }
 
@@ -569,6 +578,26 @@ async function readLengthUnit(focas) {
     return { unit: (v & 1) ? 'inch' : 'mm', unit_source: 'parameter 5001 bit 0' };
 }
 
+// 伺服轴名，按连接缓存。
+//
+// 平铺载荷把名字和值放在两个数组里，所以 servo_load 与 servo_current 都需要同一份轴名。
+// 不缓存就是每轮两次 `cnc_rdaxisname`，而轴名在一条连接内不会变 —— 与 `readaxiscount`
+// 用 `_axnum` 缓存是同一个理由。
+//
+// **每次调用都校验条数，不能只在填缓存的那一次校验。** 缓存返回的是发起次调用时取的名字
+// 列表，而两个表的**值**条数各自受限于回包长度（`_loadReadings`）：控制器回一个截断的
+// 回包时，其中一个表会比另一个表短。只在首次校验会让后一个调用拿到过长的名字列表，
+// 于是两个数组对不上而没有任何报错。所以这里每次都用调用方自己的 count 切片。
+//
+// `what` 只是用于报错时区分是哪个表（两个表共用同一份轴名）。
+async function servoAxisNames(focas, count, what) {
+    if (!focas._axisNames) focas._axisNames = await focas.readaxisnames(count);
+    const names = focas._axisNames;
+    if (names.length < count)
+        throw new Error(`cnc_rdaxisname: ${names.length} names for ${count} axes (${what})`);
+    return names.slice(0, count);
+}
+
 async function fnAxesData(focas, axisType) {
     // 每个子类型都交给 focas.js 里对应的读取器；位置类的就是 readaxes() 接收的 `what` 位掩码。
     switch (axisType) {
@@ -577,29 +606,23 @@ async function fnAxesData(focas, axisType) {
         case 'spindle_speed':
             return { actual_spindle_rpm: await focas.readactspindlespeed() };
         case 'spindle_load': {
-            // 每个主轴一个值；标量给第一个主轴，这样已有流程不用改，数组里装剩下的。
+            // 主轴表：数值数组 + 名字数组，两者同序。名字条数必须等于数值条数，
+            // 否则宁可整块降级 —— 一个不带名字的数值比“没读到”更可信，也更难查。
             const loads = await focas.readspmeter();
-            return {
-                spindle_load_percent:  loads.length ? loads[0] : null,
-                spindle_load_percents: loads,
-                spindle_load_names:    await focas.readspindlenames(loads.length),
-            };
+            const names = await focas.readspindlenames(loads.length);
+            if (names.length < loads.length)
+                throw new Error(`cnc_rdspdlname: ${names.length} names for ${loads.length} spindles`);
+            return { spindle_load_percents: loads, spindle_names: names };
         }
         case 'servo_load': {
             const loads = await focas.readsvmeter();
-            return {
-                servo_load_percent: loads,
-                servo_load_axes:    await focas.readaxisnames(loads.length),
-            };
+            return { servo_load_percents: loads, servo_axes: await servoAxisNames(focas, loads.length, 'servo_load') };
         }
         case 'servo_current': {
             // 与负载表同一个 opcode，只是用这个选择器让控制器以安培回。
             // 与百分比数组一样按量值报告，所以一个发电制动的轴在这里也读正数。
             const amps = await focas.readservocurrent();
-            return {
-                servo_load_current_amps: amps,
-                servo_load_axes:         await focas.readaxisnames(amps.length),
-            };
+            return { servo_current_amps: amps, servo_axes: await servoAxisNames(focas, amps.length, 'servo_current') };
         }
         case 'abs_pos':
             return { absolute_position: await focas.readaxes(1) };
@@ -627,6 +650,18 @@ async function fnAxesDataAll(focas) {
     for (const subtype of AXES_SUBTYPES_ALL) {
         Object.assign(out, (await fnAxesData(focas, subtype)) || {});
     }
+    // 两个伺服表共用 `servo_axes`，但它们的**值**条数各自受限于回包长度。控制器回一个
+    // 截断的回包时两个表会不等长，而 `Object.assign` 让后一个的轴名覆盖前一个 ——
+    // 于是两个数组对不上、且没有任何报错。一个 `servo_axes` 无法同时配两个不同长度的
+    // 数组，所以这里整个 `axes_data` 降级为 null，由字段自己的 `errors` 记录原因。
+    // 宁可没数据，也不发一份按错标索引的负载。
+    const load = out.servo_load_percents;
+    const amps = out.servo_current_amps;
+    if (Array.isArray(load) && Array.isArray(amps) &&
+        (load.length !== amps.length || load.length !== (out.servo_axes || []).length))
+        throw new Error(
+            `cnc_rdsvmeter: servo_load and servo_current disagree on the axis count ` +
+            `(${load.length} vs ${amps.length}) — a truncated reply`);
     return out;
 }
 
@@ -963,42 +998,30 @@ async function fnAll(focas, runModes, cncSeries, log) {
     const tofs    = await read('tool_offsets',       () => fnToolOffsets(focas));
 
     // ── 一级/二级字段 ──────────────────────────────────────────────────────
-    // 它们进 All Data，是因为每一个都是单次轻量读取，且在没这个函数的系列上
-    // 各自降级成 null。
+    // 单次轻量读取，且在没这个函数的系列上各自降级成 null。
+    // machine_id 仅 0i-D/F、30i，在更旧的机器上仍花一次往返并回 EW_FUNC，所以
+    // 轮询混合机队的流程应该改用单独的函数。
     //
-    // 在较旧的机器上它们**不是**免费的：cnc_rdcncid 和 cnc_statinfo2 仅 0i-D/F、30i，
-    // cnc_rdpm_item 从 16i-B 开始，而 cnc_rdcommand 在 16i/18i/21i 上不存在。
-    // 在那些机器上，各自花一次往返并回 EW_FUNC。要轮询混合机队的流程应该改用
-    // 单独的函数。
+    // `sequence_number`、`modal_commands`、`maintenance`、`block_count`、
+    // `machine_state_ext`、`system_software` 都还有独立功能，但**不再进 All Data**：
+    // 它们要么按系列缺席（cnc_rdcommand 在 16i/18i/21i 上不存在），要么是低频选件
+    // （程序重启计数器、维护项目），每轮为它们各付一次往返不值得。要它们就读
+    // 那一个功能，别把它们的缺席摊到每一次轮询上。
     const machineId = await read('machine_id',       () => fnMachineId(focas));
-    const seqnum    = await read('sequence_number',  () => fnSequenceNumber(focas));
-    const modal     = await read('modal_commands',   () => fnCommand(focas, 'modal'));
     const progmem   = await read('program_memory',   () => fnProgramMemory(focas));
-    const maint     = await read('maintenance',      () => fnMaintenance(focas));
-    const blkcount  = await read('block_count',      () => fnBlockCount(focas));
     const calendar  = await read('calendar',         () => fnCalendar(focas));
-    const status2   = await read('machine_state_ext', () => fnStatusInfo2(focas, runModes));
 
-    // 运行环境信息。两者实际上都是静态的，各只需一次往返，所以应该放进快照：
-    // 平台反正 30 分钟读一次这个话题。它们与 `controller` 分开保留，因为
-    // `controller` 是 cnc_sysinfo，说的是这个 CNC 是什么，而这两个说的是它被
-    // 装在哪台机器上。
-    const software  = await read('system_software',  () => fnSystemSoftware(focas));
+    // 机床厂家/型号：`controller` 是 cnc_sysinfo，只说这个 CNC 的型号，同一型号的
+    // 每台机器都一样；pmc_title 才是“这台机器”是谁。它是静态的，一轮一次往返不是负担。
     const pmcTitle  = await read('pmc_title',        () => fnPmcTitle(focas));
 
     return {
         controller:       sysinfo,
         machine_id:       machineId,
         machine_state:    status,
-        machine_state_ext: status2,
         active_program:   program,
-        sequence_number:  seqnum,
-        modal_commands:   modal,
         program_memory:   progmem,
-        maintenance:      maint,
-        block_count:      blkcount,
         calendar:         calendar,
-        system_software:  software,
         pmc_title:        pmcTitle,
         timers,
         part_count:       parts,
@@ -1105,8 +1128,11 @@ const META_KEYS = ['timestamp', 'path', 'max_path'];
 // 整个载荷都是整机级的功能
 const DEVICE_WHOLE = new Set(['machine_id', 'system_software', 'pmc_title',
                               'program_memory', 'maintenance', 'pmc_read']);
-// 整机级字段清单（按功能）；默认用 DEVICE_TOP
-const DEVICE_TOP = ['machine_id', 'system_software', 'pmc_title', 'program_memory', 'maintenance'];
+// 整机级字段清单（按功能）；默认用 DEVICE_TOP。
+// 这里只能列**现在真的在 All Data 里**的键。2026-12-06 移出 All Data 的六个字段
+// （含 system_software、maintenance）已从这张表删去 —— 留着不报错，但它们会让
+// 读这张表当 schema 的人以为那两个字段还在快照里。
+const DEVICE_TOP = ['machine_id', 'pmc_title', 'program_memory'];
 // `controller` 是混合对象：型号/软件版本整机，`axes` 每路径各自（实测 5 vs 7）
 const CONTROLLER_WHOLE = ['cnc_type', 'mt_type', 'series', 'version', 'max_axes'];
 const DEVICE_BY_FN = {
@@ -1206,20 +1232,26 @@ async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}
     }
 
     const slot = (i) => {
+        // 路径槽只带 path：`timestamp` 与 `max_path` 是整机级的，放在顶层 meta 里
+        // 一次，而不是每条路径重复一遍。重复的那份是同一秒的副本，却会让消费者
+        // 以为两条路径的读数来自不同时刻。
         const p2 = parts[i];
-        const tail = { timestamp: p2.meta.timestamp || raw[i].timestamp,
-                       path:     p2.meta.path      || raw[i].path || i + 1,
-                       max_path: p2.meta.max_path  || raw[i].max_path };
+        const tail = { path: p2.meta.path || raw[i].path || i + 1 };
         const body = p2.rest;
         if (Array.isArray(body)) return Object.assign(body, tail);
         const keys = Object.keys(body).filter(k => !META_KEYS.includes(k));
-        return keys.length ? Object.assign({}, body, tail)
-                           : { path: tail.path, max_path: tail.max_path, timestamp: tail.timestamp };
+        return keys.length ? Object.assign({}, body, tail) : { path: tail.path };
     };
 
-    // max_path 是整机属性（路径总数），放 device 里一次，不必每条路径重复
-    if (Object.keys(device).length || maxPath > 0) device.max_path = maxPath;
-    const out = { device, paths: parts.map((_, i) => slot(i)) };
+    // 顶层 meta：一次轮询一个时刻、一个路径总数。此前这两项在 `device` 里，但
+    // `device` 装的是**整机属性**（跟着核对下去、不一致就降级回 paths），而时刻与
+    // 路径总数不是读数，它们是这份载荷的形状 —— 所以它们单独成 `meta`，device 里
+    // 不再重复一份。`timestamp` 取第一条路径的读数时刻：各路径是依次读的，但整份
+    // 载荷描述的就是这一轮，逐路径的时间戳会让人去找它们之间的先后关系，而那个
+    // 关系不决定任何字段的含义。
+    const meta = { timestamp: parts[0].meta.timestamp || raw[0].timestamp,
+                   max_path: maxPath };
+    const out = { meta, device, paths: parts.map((_, i) => slot(i)) };
     if (mismatch.length) out.device_mismatch = mismatch;
     return out;
 }

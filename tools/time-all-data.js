@@ -191,7 +191,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function summarize(p) {
     if (!p || typeof p !== 'object') return String(p);
     if (p.device && Array.isArray(p.paths))
-        return `paths[${p.paths.length}] device{${Object.keys(p.device).join(',')}}` +
+        return `paths[${p.paths.length}] meta{${Object.keys(p.meta || {}).join(',')}} device{${Object.keys(p.device).join(',')}}` +
                (p.device_mismatch ? ` MISMATCH ${p.device_mismatch.join(',')}` : '');
     return `keys{${Object.keys(p).join(',')}}`;
 }

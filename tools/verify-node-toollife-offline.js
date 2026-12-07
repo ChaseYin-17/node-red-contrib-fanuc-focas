@@ -200,6 +200,51 @@ function modelStubs(groups) {
 const g = (n, life, counter, type = 1) =>
     ({ grp_no: n, n_tool: 1, count_value: life, counter, count_type: type, opt_grpno: 0, life_rest: 0 });
 
+// The `geometry_z` record. A group whose Z cannot be resolved keeps `null`, so the
+// stubs below deliberately leave a few unresolvable: an offset number the table does not
+// have, and a group with no current tool. Those must not become zeros.
+async function geometricZ() {
+    h('2d — geometry_z is one {offset,value,raw,dec} record per group');
+    makeNode('tool_life');
+    modelStubs([g(1, 500, 412), g(2, 500, 0), g(3, 500, 0)]);
+
+    // The offset table: type 3 is the Z-geometry column on M series, and
+    // TOFS_RANGE_TYPE_M maps type 3 → range 0, so that range is the one that must
+    // answer with the Z values.
+    Focas.prototype.readtofsinfo = async () => ({ ofs_type: 2, memory: 'memory C', use_no: 3 });
+    Focas.prototype.readtofsr    = async (s, e, rangeType) => Array.from(
+        { length: e - s + 1 }, (_, i) => (rangeType === 0
+            ? { value: (i + 1) * 1.25, raw: (i + 1) * 1250, dec: 3, unit: 10 }
+            : { value: 0, raw: 0, dec: 3, unit: 10 }));
+    Focas.prototype.tofsTypeName = (t) => (t === 3 ? 'tool length geometry' : `type ${t}`);
+
+    // group 1 -> offset 1 (resolvable); group 2 -> offset 2 via tool_num;
+    // group 3 -> h_code 99, an offset the table does not have -> null.
+    Focas.prototype.read2tlifedata = async (grpNo) => {
+        if (grpNo === 3) return { h_code: 99, tool_num: 0 };
+        if (grpNo === 2) return { h_code: 0,  tool_num: 2 };
+        return { h_code: 1, tool_num: 1 };
+    };
+    warnings.length = 0;
+    const tl = (await poll({})).payload;
+
+    const z1 = tl.groups.find(x => x.group === 1).geometry_z;
+    check(z1 && typeof z1 === 'object' && typeof z1 !== 'string',
+          `group 1 geometry_z is a record, not a bare string: ${JSON.stringify(z1)}`);
+    check(z1 && z1.offset === 1,
+          `the compensation number travels inside the record (offset = ${z1 && z1.offset})`);
+    check(z1 && z1.value === '1.250' && z1.raw === 1250 && z1.dec === 3,
+          `value/raw/dec are the offset table's own numbers: ${JSON.stringify(z1)}`);
+    check(z1 && typeof z1.value === 'string', 'value is a string, so dec 0 would not print "127733.0"');
+    check(tl.groups.find(x => x.group === 2).geometry_z.offset === 2,
+          'h_code = 0 falls back to tool_num');
+    check(tl.groups.find(x => x.group === 3).geometry_z === null,
+          `an offset number not in the table leaves the whole record null: ${JSON.stringify(tl.groups.find(x => x.group === 3).geometry_z)}`);
+    check(!('geometry_z_offset' in tl.groups[0]),
+          'the sibling geometry_z_offset field is gone, not duplicated');
+    check(warnings.length === 0, `a clean resolve logs nothing (warnings: ${JSON.stringify(warnings)})`);
+}
+
 async function model() {
     h('2 — per-group model');
     makeNode('tool_life');
@@ -301,16 +346,31 @@ async function allData() {
     warnings.length = 0;          // section 3b deliberately left a warning behind
     const p = (await poll({})).payload;
 
-    check(p.axes_data && Array.isArray(p.axes_data.servo_load_percent),
-          `axes_data present (servo_load_percent = ${JSON.stringify(p.axes_data && p.axes_data.servo_load_percent)})`);
-    check(p.axes_data && p.axes_data.spindle_load_names && p.axes_data.spindle_load_names[0] === 'S',
-          'axes_data carries the spindle names');
+    check(p.axes_data && Array.isArray(p.axes_data.servo_load_percents) && p.axes_data.servo_load_percents.length === 3,
+          `axes_data present (servo_load_percents = ${JSON.stringify(p.axes_data && p.axes_data.servo_load_percents)})`);
+    check(p.axes_data && Array.isArray(p.axes_data.servo_axes) && p.axes_data.servo_axes.length === 3,
+          `servo_axes carries one name per value: ${JSON.stringify(p.axes_data && p.axes_data.servo_axes)}`);
+    check(p.axes_data && Array.isArray(p.axes_data.spindle_load_percents) &&
+          Array.isArray(p.axes_data.spindle_names) && p.axes_data.spindle_names[0] === 'S',
+          `spindle names sit beside the values: ${JSON.stringify(p.axes_data && p.axes_data.spindle_names)}`);
+    // Every array and its name list must be the same length, or a consumer indexing them
+    // together reads the wrong axis. That is the whole risk of a flat payload.
+    check(p.axes_data && p.axes_data.servo_load_percents.length === p.axes_data.servo_axes.length &&
+          p.axes_data.servo_current_amps.length === p.axes_data.servo_axes.length &&
+          p.axes_data.spindle_load_percents.length === p.axes_data.spindle_names.length,
+          `values and names are the same length on every meter`);
+    // The record shape is gone, and so are the six older flat keys: each would be a second
+    // name for one reading, which is how two fields go out of step.
+    const gone = ['servo_load', 'servo_current', 'spindle_load', 'servo_load_percent',
+                  'servo_load_axes', 'spindle_load_percent',
+                  'spindle_load_names', 'servo_load_current_amps'];
+    check(gone.every(k => !(k in (p.axes_data || {}))),
+          `the old load keys are gone (${gone.filter(k => k in (p.axes_data || {})).join(',') || 'none left'})`);
+    check(p.axes_data && Array.isArray(p.axes_data.servo_current_amps) &&
+          p.axes_data.servo_current_amps.length === 3,
+          `servo_current_amps has one value per axis: ${JSON.stringify(p.axes_data && p.axes_data.servo_current_amps)}`);
     check(p.tool_life && p.tool_life.group_count === 2 && p.tool_life.using_group === 2,
-          `tool_life present (group_count = ${p.tool_life && p.tool_life.group_count})`);
-    const keys = Object.keys(p.axes_data || {});
-    check(keys.indexOf('servo_load_current_amps') > keys.indexOf('servo_load_percent') &&
-          keys.indexOf('servo_load_current_amps') < keys.indexOf('spindle_load_percent'),
-          `servo readings sit together: ${keys.join(', ')}`);
+          `tool_life present (group_count = ${p.tool_life && p.tool_life.using_group})`);
     check(p.feedrate_spindle && 'actual_feedrate_mm_min' in p.feedrate_spindle, 'feedrate_spindle kept');
     check(p.errors && Object.keys(p.errors).length === 0, 'All Data reports errors {} on a clean run');
     check(warnings.length === 0, `no field degraded (warnings: ${JSON.stringify(warnings)})`);
@@ -337,6 +397,60 @@ async function failureShapes() {
     Focas.prototype._reqSingle = async () => ({ len: 0, error: 6, data: Buffer.alloc(8) });
     m = await f.readtlinfo().then(() => '(no throw)', e => e.message);
     check(/cnc_rdtlinfo: CNC returned EW_NOOPT \(6\)/.test(m), `tool-life read: ${m}`);
+
+    // ── the load record must never claim a value it cannot name ─────────────
+    // `{ name: null, percent: 42 }` reads as "a real reading, owner unknown", which
+    // is more misleading than a null field. Fewer names than values has to raise.
+    h('6 — a load record never carries a value without its name');
+    Focas.prototype.readsvmeter      = async () => [10, 20, 30];
+    Focas.prototype.readservocurrent = async () => [1, 2, 3];
+    Focas.prototype.readspmeter      = async () => [40];
+    Focas.prototype.readaxisnames    = async () => ['X'];      // one name for three axes
+    Focas.prototype.readspindlenames = async () => [];        // no name for the spindle
+
+    makeNode('axes_data');
+    for (const [sub, re] of [['servo_load', /cnc_rdaxisname: 1 names for 3 axes \(servo_load\)/],
+                             ['servo_current', /cnc_rdaxisname: 1 names for 3 axes \(servo_current\)/],
+                             ['spindle_load', /cnc_rdspdlname: 0 names for 1 spindles/]]) {
+        let err = null;
+        try { await poll({ subtype: sub }); } catch (e) { err = e.message; }
+        check(re.test(err || ''), `${sub} raises when the names do not cover the values: ${err || '(no throw)'}`);
+    }
+
+    // ── the truncated reply, which is the case the cache used to hide ────────
+    // The two meters get their value count from the REPLY LENGTH, not from cnc_rdaxisnum,
+    // so one of them can come back short. servo_load runs first and seeds the name cache;
+    // if the length check only happened there, servo_current would then be handed a
+    // longer name list than it has values and the payload would go out mismatched and
+    // silent. Both arrays must still line up.
+    h('6b — a short reply on one meter does not misalign the other');
+    Focas.prototype.readsvmeter      = async () => [20, 61, 11];              // 3 of 5 axes
+    Focas.prototype.readservocurrent = async () => [2.67, 8.93, 3.07, 0, 1.49]; // all 5
+    Focas.prototype.readspmeter      = async () => [0];
+    Focas.prototype.readaxiscount    = async () => 5;
+    Focas.prototype.readaxisnames    = async () => ['X', 'Y', 'Z', 'B', 'X2'];
+    Focas.prototype.readspindlenames = async () => ['S'];
+
+    makeNode('all');
+    warnings.length = 0;
+    Focas.prototype.readpmctitle = async () => ({ mtb: '', machine: '', type: '', prgno: '',
+        prgvers: '', prgdraw: '', date: '', design: '', written: '', remarks: '' });
+    const q = (await poll({})).payload;
+    // One `servo_axes` cannot index two arrays of different lengths, so `All Data`
+    // degrades the whole block rather than publishing a mismatch. A single-subtype
+    // read still works — the shortened meter just carries its own shorter name list.
+    check(q.axes_data === null,
+          `All Data nulls axes_data when the two meters disagree (${JSON.stringify(q.axes_data && Object.keys(q.axes_data))})`);
+    check(q.errors && /disagree on the axis count/.test(JSON.stringify(q.errors.axes_data || {})),
+          `the reason names the truncated reply: ${JSON.stringify(q.errors && q.errors.axes_data)}`);
+
+    // The shortened meter alone is still usable: its own name list is sliced to its own
+    // length, so it indexes correctly even when cnc_rdaxisnum says there are more axes.
+    makeNode('axes_data');
+    const one = (await poll({ subtype: 'servo_load' })).payload;
+    check(one.servo_load_percents.length === 3 && one.servo_axes.length === 3,
+          `a lone short meter carries 3 names for 3 values: ` +
+          `${JSON.stringify(one.servo_load_percents)} ${JSON.stringify(one.servo_axes)}`);
 }
 
 (async () => {
@@ -344,6 +458,7 @@ async function failureShapes() {
 
     await offsets();
     await model();
+    await geometricZ();
     await paging();
     await allData();
     await failureShapes();

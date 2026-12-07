@@ -599,6 +599,9 @@ class Focas {
         this.maxpath = 1;
         // 轴数/主轴数的会话级缓存（见 readaxiscount）
         this._axnum  = {};
+        // 轴名缓存（见 fanuc-focas.js 的 servoAxisNames）：两个负载表共用一份轴名。
+        // 放在这里而不是在调用方临时创建，是为了让一条连接的所有缓存都归构造函数管。
+        this._axisNames = null;
         this.socket  = null;
         this.sysinfo = null;
     }
