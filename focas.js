@@ -604,6 +604,8 @@ class Focas {
         this._axisNames = null;
         this.socket  = null;
         this.sysinfo = null;
+        // 被 destroy() 掉就置位：All Data 逐字段读据此停手，不再对一条已断的连接发请求。
+        this.destroyed = false;
     }
 
     // ── Socket 辅助函数 ────────────────────────────────────────────────────────
@@ -659,6 +661,7 @@ class Focas {
     // ── 连接 / 断开 ────────────────────────────────────────────────────────
     // 不做 CLS 握手直接丢掉 socket。可重复调用，对已经死掉的 socket 也安全。
     destroy() {
+        this.destroyed = true;
         const sock = this.socket;
         this.socket = null;
         if (!sock) return;

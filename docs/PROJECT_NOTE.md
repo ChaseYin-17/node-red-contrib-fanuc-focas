@@ -68,37 +68,119 @@ polls its own device in parallel.
 To isolate the client side again, run a stub FOCAS answerer on localhost and point N nodes at
 it. `tools/verify-node-sessions.js` probes the real limit and guards the refusal path.
 
+**Where the limit is absorbed:** the poll queue lives on the config node, which holds the
+`host`/`port` pair, so it is **one queue per device** (see the next section). A controller
+therefore only ever sees one session from this flow, whatever the limit happens to be on that
+model — the 5 above is a measurement on one 31i, not a protocol constant.
+
 ---
 
-## Deferred: one poll queue per device
+## One poll queue per device, not per node — 2026-12-08
 
-The poll queue added with the session fix lives in `FanucFocasNode`, so it serialises a
-**node's** own polls. It is not per device: two nodes pointed at the same controller still
-open two sessions at once and can collide.
+The queue used to live in `FanucFocasNode`, so it serialised a **node's** own polls: two nodes
+pointed at the same controller still opened two sessions at once and could collide.
 
-Left as it is because the deployment is one node per device, where each controller only ever
-sees one session at a time and the limit above is never approached.
+It now lives in `FanucConfigNode` (`_chain` + `run()`), which is the object that owns
+`host`/`port` — so **one queue per device**, not one globally. Forty controllers are forty
+independent queues that never see each other, and a fan-out across devices still costs the
+slowest device rather than the sum.
 
-**Pick this up when** a second node is pointed at a controller that already has one, or when
-`Open refused` / `ECONNREFUSED` shows up in a flow that was working.
+Within one device the polls now run one after another: N nodes firing on the same inject take
+the **sum** of their poll durations instead of the longest. That is the deliberate trade — the
+slot limit is what made the parallel case fail, and `0x0103` is the symptom. Size the inject
+interval against that one device's summed polls.
 
-**The change:** move the queue into `FanucConfigNode` so every node sharing a device takes
-its turn on one session. It is a no-op for the one-node-per-device topology, so it can be
-done defensively at any time.
+Guarded offline by `tools/verify-node-queue-offline.js` §1: two nodes on one config, fired at
+once, must never have more than one session in flight.
+
+**Still open:** two *config nodes* pointed at the same `host:port` would still be two queues.
+A per-process map keyed by `host:port` would close that, and it is not done because the
+deployment is one config per device.
 
 ---
 
 ## Deferred: bounded queue
 
-The queue is unbounded (`queue = queue.then(...)`). A device whose poll outlasts the inject
-interval accumulates messages without limit — memory, plus latency that keeps growing.
+The queue is still a plain promise chain, so a device whose poll outlasts the inject interval
+accumulates messages without limit — memory, plus a latency that keeps growing. Now that it is
+per device rather than per node, one sick device also delays every other node pointed at it.
 
-It only bites when a device is sick (a hung poll costs the full 5s timeout) or the inject is
-faster than a poll (~130ms for `All Data` on the machine above). Queues are per node, so one
-sick device cannot slow the others down.
+It bites when a device is sick (see the poll deadline below: without it one round can cost
+330 s) or the inject is faster than a poll. The measured `All Data` round is **1378–1463 ms**
+on `10.192.233.196` (31i, 2026-12-04, `tools/time-all-data.js`, 66 reads) — an earlier note in
+this file quoted ~130 ms, and that number predates the tier-1/2 fields.
 
 **The change:** bound the queue and drop stale messages, or coalesce duplicates so only the
-newest pending request survives.
+newest pending request survives. Dropped messages still need their `done()` called, or the
+upstream node waits forever — pick that semantics deliberately.
+
+---
+
+## Poll deadline: 30 s per round — 2026-12-08
+
+`All Data` is 66 sequential reads, and each read carries its own 5 s receive timeout
+(`focas.js`'s `_recv`). A controller that answers nothing therefore bounds one round at
+**330 s**, with the device's queue held for those five minutes and every other node on that
+device waiting behind it — or, for `pmc_read` with its 128-address cap, **640 s**. Nothing
+else in the node can bound that.
+
+Two exits, one reason string:
+
+- **`all` degrades.** `fnAll`'s `read(key, fn)` checks the budget before starting each read;
+past it the field is `null`, `errors[key] = { error: 'poll deadline exceeded' }`, and the same
+reason goes to the node log through the usual `log(key, err)` path.
+- **A looping single-value selector raises.** `tool_life` (paging and the per-group geometry
+read), `axes_data: all`, `parameters`, `macro`, `pmc_read` and `work_zero_offsets` check the
+runtime before each iteration and throw the same reason. Half a compensation table or part of
+a parameter map would be worse than no answer, so those keep their `raises` behaviour.
+
+**No `code`** on either — the contract already says a failure that is not a CNC status carries
+no code, and this is not one.
+
+The comparison uses `performance.now()`, not `Date.now()`: an NTP step on an industrial PC
+would otherwise turn a 30 s budget into instant or infinite.
+
+**The 30 s value** (`POLL_DEADLINE_MS`) comes from the only round measurement in this repo:
+1378–1463 ms of wall clock over 5 runs on `10.192.233.196` (31i, 2026-12-04,
+`tools/time-all-data.js`; slowest single reads `read2tlifedata` 272 ms, `listprog` 232 ms,
+`readtofsr` 165 ms). 30 s is roughly 20× that, which leaves room for tool-life paging and for
+a 3-path machine, where `collect()` gives the N+1 connections of `path=all` **one shared
+budget** rather than one each.
+
+**Not measured: how long a legitimately slow controller may take.** If an honest round ever
+approaches 30 s the deadline starts nulling fields that are merely slow — exactly the
+`EW_NOOPT`-vs-failure confusion this project exists to avoid. Run `tools/time-all-data.js` on
+a new deployment before trusting the value there.
+
+**Overshoot:** the read already in flight when the deadline passes still runs to its own 5 s
+timeout, so the real bound is `deadline + 5 s`, not `deadline`.
+
+Guarded offline by `tools/verify-node-queue-offline.js` §2 (`FANUC_POLL_DEADLINE_MS=20`, a
+slow `cnc_statinfo`): the first field keeps its value, the next is `null`, the reason carries
+no `code`. §2b does the same for `parameters`: the poll raises and sends nothing.
+
+---
+
+## Stop / deploy closes the poll out — 2026-12-08
+
+The node's `close` handler used to only reset the status. A deploy or a node deletion therefore
+left the in-flight poll running to the end, holding a controller session until it finished —
+and, with a backlog queued, repeating that for every pending message.
+
+Now `on('close', (removed, done))` destroys the in-flight `Focas` immediately (the node passes
+a holder object into `collect()` so it can reach the instance) and any message still queued for
+that device is dropped instead of opening a session. `FnAll`'s per-field reader also stops on
+`focas.destroyed`, so a destroyed connection does not produce 60-odd failure entries on its way
+out.
+
+The two-argument form matters: the runtime only waits for `done` when the callback declares it
+(`Node.prototype.close`, 15 s budget), and a one-argument handler is treated as synchronous.
+
+**Boundary:** this is a *graceful stop*, not protection against a frozen event loop. Both this
+callback and every timer sit on the same loop, so a synchronously blocked Node-RED keeps the
+socket open no matter what — and with keepalive never enabled, the controller only learns of a
+vanished client when its own session timeout expires. That timeout is **not measured** in this
+repository.
 
 ---
 

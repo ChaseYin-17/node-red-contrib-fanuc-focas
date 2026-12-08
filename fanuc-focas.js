@@ -55,6 +55,19 @@ try {
 }
 
 
+// 整轮 poll 的墙钟上限（不是单次请求的 5s `_recv` 超时）。没有它，66 次读取 × 5s
+// = 330 秒一轮，整台设备的队列都堵在上面。取值与实测见 docs/PROJECT_NOTE.md
+// §Poll deadline；FANUC_POLL_DEADLINE_MS 只为离线验证能缩短它。
+const POLL_DEADLINE_MS = Number(process.env.FANUC_POLL_DEADLINE_MS) > 0
+    ? Number(process.env.FANUC_POLL_DEADLINE_MS)
+    : 30000;
+
+// 超预算的统一出口：All Data 逐字段降级，单值功能抛出。两处用同一句原因。
+// performance.now() 而不是 Date.now() —— NTP 跳一下就能把墙钟预算变成负数或无穷。
+const POLL_DEADLINE_MSG = 'poll deadline exceeded';
+const pastDeadline = (deadline) => performance.now() >= deadline;
+
+
 // ── 查表 ─────────────────────────────────────────────────────────────
 const AUT_MODES = {
     0:'MDI', 1:'MEMory', 2:'****', 3:'EDIT', 4:'HaNDle',
@@ -278,7 +291,7 @@ function pickMostUsedGroup(groups) {
 // 失败的子读取**不**写进载荷。它通过 `log` 记录，所以原因仍能从 Node-RED 日志
 // 找回，但载荷里只装数据：这里的零意味着“控制器说零”，而需要知道选件是否装上的
 // 调用方应该调 Tool Life 这个功能，它会抛异常。
-async function fnToolLife(focas, log) {
+async function fnToolLife(focas, log, deadline = Infinity) {
     let info = { max_group: 0, max_tool: 0, max_minute: 0, max_cycle: 0 };
     let groupCount = 0;
     let use = { next: 0, use: 0, slct: 0 };
@@ -300,6 +313,7 @@ async function fnToolLife(focas, log) {
     const raw = [];
     const maxGroup = info.max_group > 0 ? info.max_group : Infinity;
     for (let grpNo = 1; ;) {
+        if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
         const page = await focas.readgrpinfo4(grpNo);
         if (page.length === 0) break;
         raw.push(...page);
@@ -314,7 +328,7 @@ async function fnToolLife(focas, log) {
         .filter(g => g.n_tool > 0)          // 没有刀具的组没有寿命可报
         .map(g => makeToolGroup(g, usingGroup));
 
-    await attachGeometryZ(focas, groups, log);
+    await attachGeometryZ(focas, groups, log, deadline);
 
     return {
         group_count:     groupCount,
@@ -342,7 +356,7 @@ async function fnToolLife(focas, log) {
 // 是补偿号。h_code 为 0 时改用 tool_num，这是回退路径，与 collector 的做法一致。
 //
 // 两步都是尽力而为：没有刀具寿命选件，或偏置表不可读时，各组就保持 GeometryZ 为 null。
-async function attachGeometryZ(focas, groups, log) {
+async function attachGeometryZ(focas, groups, log, deadline = Infinity) {
     if (!groups.length) return;
 
     // **值不用另读：它就在 tool_offsets 那张表里。**
@@ -367,6 +381,7 @@ async function attachGeometryZ(focas, groups, log) {
     for (const entry of offsets.offsets) byNumber.set(entry.number, entry);
 
     for (const group of groups) {
+        if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
         let tool = null;
         try { tool = await focas.read2tlifedata(group.group, 0); }
         catch (e) {
@@ -598,8 +613,9 @@ async function servoAxisNames(focas, count, what) {
     return names.slice(0, count);
 }
 
-async function fnAxesData(focas, axisType) {
+async function fnAxesData(focas, axisType, deadline = Infinity) {
     // 每个子类型都交给 focas.js 里对应的读取器；位置类的就是 readaxes() 接收的 `what` 位掩码。
+    if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
     switch (axisType) {
         case 'feedrate':
             return { actual_feedrate_mm_min: await focas.readactfeed() };
@@ -645,9 +661,10 @@ const AXES_SUBTYPES_ALL = [
     'servo_load', 'servo_current', 'spindle_load',
 ];
 
-async function fnAxesDataAll(focas) {
+async function fnAxesDataAll(focas, deadline = Infinity) {
     const out = {};
     for (const subtype of AXES_SUBTYPES_ALL) {
+        if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
         Object.assign(out, (await fnAxesData(focas, subtype)) || {});
     }
     // 两个伺服表共用 `servo_axes`，但它们的**值**条数各自受限于回包长度。控制器回一个
@@ -665,21 +682,23 @@ async function fnAxesDataAll(focas) {
     return out;
 }
 
-async function fnParameters(focas, paramNums) {
+async function fnParameters(focas, paramNums, deadline = Infinity) {
     // paramNums 是逗号分隔的参数号字符串
     const nums = String(paramNums).split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
     const result = {};
     for (const n of nums) {
+        if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
         const r = await focas.readparam3(ALLAXIS, n);
         if (r && r[n]) result[n] = r[n].data[0];
     }
     return result;
 }
 
-async function fnMacro(focas, macroNums) {
+async function fnMacro(focas, macroNums, deadline = Infinity) {
     const nums = String(macroNums).split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
     const result = {};
     for (const n of nums) {
+        if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
         const r = await focas.readmacro(n);
         if (r && r[n] !== undefined) result[n] = r[n];
     }
@@ -727,7 +746,7 @@ async function fnPmcTitle(focas) {
 
 // 工件零点偏移：先数量，然后每个偏移每个轴一个值。轴数来自控制器，
 // 永远不用配置的最大值。
-async function fnWorkZeroOffsets(focas, maxAxis) {
+async function fnWorkZeroOffsets(focas, maxAxis, deadline = Infinity) {
     const info = await focas.readzofsinfo();
     // cnc_rdzofsinfo 报的是可用偏置的**数量**，而规格把它们编号为 0..use_no-1：
     // 0 是外部零点，1..6 是 G54..G59，7.. 是 G54.1Pn。第 use_no-1 号有应答，
@@ -738,6 +757,7 @@ async function fnWorkZeroOffsets(focas, maxAxis) {
 
     const offsets = [];
     for (let n = 0; n < useNo; n++) {
+        if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
         const entry = { number: n, values: {} };
 
         // 先试 ALL_AXIS：每个偏移一次往返，而不是每个轴一次（大表上是几十倍差距）。
@@ -911,7 +931,7 @@ function parsePmcSpec(spec) {
     return { spec: String(spec).trim(), area, address, bit, typeName };
 }
 
-async function fnPmcRead(focas, params) {
+async function fnPmcRead(focas, params, deadline = Infinity) {
     const specs = String(params || '').split(',').map(s => s.trim()).filter(Boolean);
     if (specs.length === 0) {
         throw new Error('PMC read: params is empty — give at least one address, e.g. "R0.0,D100:word"');
@@ -932,6 +952,7 @@ async function fnPmcRead(focas, params) {
 
     const values = [];
     for (const p of parsed) {
+        if (pastDeadline(deadline)) throw new Error(POLL_DEADLINE_MSG);
         // 请求类型的字节**宽度**，不是它的枚举值。
         const width = PMC_TYPE_WIDTH[p.typeName];
         const end = p.address + width - 1;
@@ -962,7 +983,7 @@ async function fnPmcRead(focas, params) {
 }
 
 // ── 全量读取（旧行为） ────────────────────────────────────────────────
-async function fnAll(focas, runModes, cncSeries, log) {
+async function fnAll(focas, runModes, cncSeries, log, deadline = Infinity) {
     // 每个字段独立读取：一个函数失败只把那个字段降级成 null，而不是把整个快照抹掉。
     //
     // 失败的字段是 `null`，原因**同时**经 `log` 进 Node-RED 日志、并写进载荷的
@@ -979,6 +1000,14 @@ async function fnAll(focas, runModes, cncSeries, log) {
     // 缺席的 —— 消费者不能把缺失的 code 读成 0。
     const errors = {};
     const read = async (key, fn) => {
+        // 关停时在途连接已 destroy：别再发请求。超预算：不再开新的读，
+        // 已在途的那次仍会走到自己的 5s 超时，所以真实上界是 deadline + 5s。
+        if (focas.destroyed) return null;
+        if (pastDeadline(deadline)) {
+            errors[key] = { error: POLL_DEADLINE_MSG };
+            log(key, new Error(POLL_DEADLINE_MSG));
+            return null;
+        }
         try { return await fn(); }
         catch (e) { log(key, e); errors[key] = describeReadError(e); return null; }
     };
@@ -993,8 +1022,8 @@ async function fnAll(focas, runModes, cncSeries, log) {
     const pmcalm  = await read('pmc_alarms',         () => fnPmcAlarms(focas));
     const feed    = await read('actual_feedrate_mm_min', () => focas.readactfeed());
     const spindle = await read('actual_spindle_rpm',     () => focas.readactspindlespeed());
-    const axes    = await read('axes_data',          () => fnAxesDataAll(focas));
-    const tlife   = await read('tool_life',          () => fnToolLife(focas, log));
+    const axes    = await read('axes_data',          () => fnAxesDataAll(focas, deadline));
+    const tlife   = await read('tool_life',          () => fnToolLife(focas, log, deadline));
     const tofs    = await read('tool_offsets',       () => fnToolOffsets(focas));
 
     // ── 一级/二级字段 ──────────────────────────────────────────────────────
@@ -1057,11 +1086,15 @@ function describeReadError(e) {
 // `log(key, err)` 收到字段读不出来的原因。对 `all` 来说，同样的信息也在载荷的
 // `errors` 里；单函数读会抛异常，所以调用方直接看到错误对象。
 // 一条连接、一条路径、一次功能读取。`collect()` 在 path = 0 时对它的每个路径调一次。
-async function collectPath(ip, port, cnc_series, fn, subtype, params, log, path = 1) {
+async function collectPath(ip, port, cnc_series, fn, subtype, params, log, path = 1, opts = {}) {
     // 多路径机床：FOCAS 的路径是请求帧的 c2 字，不是参数。`Focas` 把它做成实例状态，
     // 这条连接上的所有 Data window 读就都落在这一条路径上（见 focas.js 的类注释）。
     const focas    = new Focas(ip, port, { path });
     const runModes = cnc_series === '15' ? RUN_MODES_15 : RUN_MODES_16;
+    // 预算由 collect() 给（path=all 时 N+1 次连接共用一份）；holder 让节点 close 时
+    // 抓得到这条在途连接 —— 这个局部变量之外没有别的引用。
+    const deadline = opts.deadline || (performance.now() + POLL_DEADLINE_MS);
+    if (opts.holder) opts.holder.f = focas;
 
     let result;
     try {
@@ -1074,18 +1107,18 @@ async function collectPath(ip, port, cnc_series, fn, subtype, params, log, path 
             case 'timers':         result = await fnTimers(focas);                 break;
             case 'program_number': result = await fnProgramNumber(focas);          break;
             case 'part_count':     result = await fnPartCount(focas);              break;
-            case 'tool_life':      result = await fnToolLife(focas, log);          break;
+            case 'tool_life':      result = await fnToolLife(focas, log, deadline);          break;
             case 'tool_offsets':   result = await fnToolOffsets(focas);            break;
             case 'alarm_messages': result = await fnAlarmMessages(focas, cnc_series); break;
             case 'alarm_status':   result = await fnAlarmStatus(focas, cnc_series);   break;
             case 'pmc_alarms':     result = await fnPmcAlarms(focas);                 break;
-            case 'axes_data':      result = await fnAxesData(focas, subtype);      break;
-            case 'parameters':     result = await fnParameters(focas, params);     break;
-            case 'macro':          result = await fnMacro(focas, params);          break;
+            case 'axes_data':      result = await fnAxesData(focas, subtype, deadline);      break;
+            case 'parameters':     result = await fnParameters(focas, params, deadline);     break;
+            case 'macro':          result = await fnMacro(focas, params, deadline);          break;
             // ── tier-1/2 reads ────────────────────────────────────────────────
             case 'machine_id':     result = await fnMachineId(focas);              break;
             case 'work_zero_offsets':
-                result = await fnWorkZeroOffsets(focas, parseInt(focas.sysinfo.axes, 10) || 1);
+                result = await fnWorkZeroOffsets(focas, parseInt(focas.sysinfo.axes, 10) || 1, deadline);
                 break;
             case 'sequence_number': result = await fnSequenceNumber(focas);        break;
             case 'command':        result = await fnCommand(focas, subtype);       break;
@@ -1096,9 +1129,9 @@ async function collectPath(ip, port, cnc_series, fn, subtype, params, log, path 
             case 'system_software': result = await fnSystemSoftware(focas);        break;
             case 'pmc_title':      result = await fnPmcTitle(focas);               break;
             case 'status_info2':   result = await fnStatusInfo2(focas, runModes); break;
-            case 'pmc_read':       result = await fnPmcRead(focas, params);        break;
+            case 'pmc_read':       result = await fnPmcRead(focas, params, deadline);        break;
             case 'all':
-            default:               result = await fnAll(focas, runModes, cnc_series, log); break;
+            default:               result = await fnAll(focas, runModes, cnc_series, log, deadline); break;
         }
         // 对列表形状的结果做对象展开会把它变成 {"0":..,"1":..}，
         // 所以 alarm_messages 保留数组，把时间戳作为属性挂上去。
@@ -1111,6 +1144,7 @@ async function collectPath(ip, port, cnc_series, fn, subtype, params, log, path 
             : { ...result, ...tail };
     } finally {
         await focas.disconnect();
+        if (opts.holder && opts.holder.f === focas) opts.holder.f = null;
     }
     return result;
 }
@@ -1191,18 +1225,24 @@ function splitOne(fn, payload) {
 //
 // 返回 `{ device, paths: [ {path, …}, … ] }`：整机属性只出现一份，路径属性每条路径
 // 一份。device 的键**逐路径核对过**，不一致就降级回 paths 并记进 device_mismatch。
-async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}, path = 1) {
-    if (path > 0) return collectPath(ip, port, cnc_series, fn, subtype, params, log, path);
+async function collect(ip, port, cnc_series, fn, subtype, params, log = () => {}, path = 1, opts = {}) {
+    // 整轮共用一份预算：path=all 是 N+1 次连接，不给每条路径各发一个 30s。
+    const o = { ...opts, deadline: opts.deadline || (performance.now() + POLL_DEADLINE_MS) };
+    if (path > 0) return collectPath(ip, port, cnc_series, fn, subtype, params, log, path, o);
 
     // path === 0：先探一次拿到 max_path
     const probe = new Focas(ip, port, { path: 1 });
+    if (o.holder) o.holder.f = probe;
     let maxPath = 1;
     try { await probe.connect(); maxPath = probe.maxpath; }
-    finally { await probe.disconnect(); }
+    finally {
+        await probe.disconnect();
+        if (o.holder && o.holder.f === probe) o.holder.f = null;
+    }
 
     const raw = [];
     for (let p = 1; p <= maxPath; p++)
-        raw.push(await collectPath(ip, port, cnc_series, fn, subtype, params, log, p));
+        raw.push(await collectPath(ip, port, cnc_series, fn, subtype, params, log, p, o));
 
     const parts = raw.map(pl => splitOne(fn, pl));
 
@@ -1268,6 +1308,22 @@ module.exports = function(RED) {
         // max_path 决定范围）。默认 1，也就是单路径机的唯一路径。
         const raw = String(config.path === undefined ? '' : config.path).trim();
         this.path       = raw === 'all' ? 0 : (Number.isInteger(parseInt(raw, 10)) ? parseInt(raw, 10) : 1);
+
+        // 队列挂在这里 = 按**设备**串行（host/port 在 config 上），不是全局：40 台
+        // 就是 40 条互不相干的队列。关停后不再跑队列里剩下的消息。
+        this._chain = Promise.resolve();
+        this._dead  = false;
+
+        // 返回 false = 设备已关闭、这条任务没跑，调用方据此收尾；任务自己的异常不打断队列。
+        this.run = (task) => {
+            const run = () => (this._dead
+                ? false
+                : Promise.resolve().then(task).then(() => true, () => true));
+            return (this._chain = this._chain.then(run, run));
+        };
+
+        // runtime 先停 poll 节点、后停 config，所以到这里时在途连接已经被节点自己断掉了。
+        this.on('close', () => { this._dead = true; });
     }
     RED.nodes.registerType('fanuc-config', FanucConfigNode);
 
@@ -1281,13 +1337,21 @@ module.exports = function(RED) {
             return;
         }
 
-        // 轮询在节点内串行化。每次轮询占一个 FOCAS 会话，而控制器一次只允许几个，
-        // 所以两条消息并发处理 —— 一次比轮询快的 inject，或多个节点接到一个 inject
-        // —— 会让后面的被拒绝。排队会在 inject 堆积时带来延迟，但从不丢消息，
-        // 也从不开启第二个会话。
-        let queue = Promise.resolve();
+        // 排队在 config 上（按设备）；这里只放关停状态和在途连接 holder。
+        let dead = false;
+        const holder = { f: null };
+        // tools/ 的 stub 用普通对象冒充 config（那种场景没有并发）。替身也要排队：
+        // 否则两条消息会同时开会话，而"一台设备一条会话"正是这次改动的前提。
+        let chain = Promise.resolve();
+        const run = typeof server.run === 'function'
+            ? server.run.bind(server)
+            : (task) => {
+                const go = () => Promise.resolve().then(task).then(() => true, () => true);
+                return (chain = chain.then(go, go));
+            };
 
         async function poll(msg, send, done) {
+            if (dead) return;          // 已关停：排到的消息直接丢掉，不再开会话
             // 允许通过 msg 覆盖 function/subtype/params
             const fn      = msg.function  || config.fn      || 'all';
             const subtype = msg.subtype   || config.subtype || 'feedrate';
@@ -1312,11 +1376,13 @@ module.exports = function(RED) {
                     ? msgPath
                     : (Number.isInteger(cfgPath) && cfgPath >= 0 ? cfgPath : 1);
                 msg.payload = await collect(server.host, server.port, server.cnc_series,
-                                            fn, subtype, params, log, path);
+                                            fn, subtype, params, log, path, { holder });
+                if (dead) return;      // 关停后再 send/done 都是往已关闭的节点上打
                 node.status({ fill:'green', shape:'dot', text:'ok' });
                 send(msg);
                 done();
             } catch (err) {
+                if (dead) return;
                 node.status({ fill:'red', shape:'ring', text: err.message });
                 node.error(err.message, msg);
                 done(err);
@@ -1324,13 +1390,22 @@ module.exports = function(RED) {
         }
 
         node.on('input', function(msg, send, done) {
-            // poll() 通过 done() 报告且不会 reject，所以调用链不会断；
-            // catch 只是防它 try 之外出故障的兵。
-            queue = queue.then(() => poll(msg, send, done), () => poll(msg, send, done))
-                         .catch(() => {});
+            // 队列在 config 节点上（按设备），不在本节点：同一台机的两个节点排队，
+            // 跨设备并行。poll() 通过 done() 报告且不会 reject，所以调用链不会断。
+            // .catch 是兵：done() 里跑的是 runtime 的 onComplete hook 和完成路由，
+            // 那里抛一下就会变成未捕获拒绝（Node ≥15 直接结束进程）。
+            run(() => poll(msg, send, done))
+                .then(ran => { if (!ran && !dead) done(); })
+                .catch(() => {});
         });
 
-        node.on('close', () => node.status({}));
+        // 两参数形式才会拿到 done（runtime 只等声明了它的回调）。
+        node.on('close', (removed, done) => {
+            dead = true;
+            node.status({});
+            if (holder.f) holder.f.destroy();
+            done();
+        });
     }
     RED.nodes.registerType('fanuc-focas', FanucFocasNode);
 };

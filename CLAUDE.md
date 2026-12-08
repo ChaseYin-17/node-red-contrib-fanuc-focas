@@ -20,7 +20,13 @@ node tools/verify-node-toollife-offline.js
 node tools/verify-node-alarms-offline.js
 node tools/verify-decoders-offline.js
 node tools/verify-tier12-offline.js
+node tools/verify-node-queue-offline.js
 ```
+
+`verify-node-queue-offline.js` needs no controller either and covers no decoder: it drives the
+real node to pin the **scheduling** — one session in flight per device however many poll nodes
+share a config, the per-round deadline degrading to `null` with a reason that carries no `code`,
+and `close` destroying the in-flight connection instead of leaving it to finish.
 
 `verify-decoders-offline.js` replays byte strings captured from a real controller, so it
 covers the wire decoders (`cnc_rdparam3`, `cnc_rdmacro`, `cnc_rdprogdir`, `cnc_rdalmmsg`,
@@ -136,8 +142,11 @@ before trusting any new decoder.
   source. The path has moved before; the script auto-detects it or takes `FOCAS_DLL_DIR`.
 - `docs/PROJECT_NOTE.md` — measured controller limits and deliberately deferred work. Read it before
   touching decoders, timeouts or paging; append new measurements there rather than in `README.md`.
-  Its companions are `docs/FOCAS_API_GUIDE.md` (the API reference) and `docs/NOTE.md` (pitfalls).
-  `.gitignore` excludes only `docs/FANUC_Focas_API/`, so these three files commit while the SDK
+  Its companions are `docs/FOCAS_API_GUIDE.md` (the API reference), `docs/NOTE.md` (pitfalls)
+  and `docs/FUNCTIONS.md` (what each `msg.function` calls, which readers, `subtype`/`params`,
+  and how it fails — the per-selector view that neither README's field tables nor
+  PROJECT_NOTE's wire notes give).
+  `.gitignore` excludes only `docs/FANUC_Focas_API/`, so these files commit while the SDK
   beside them does not.
 
 ## Protocol notes
@@ -161,8 +170,10 @@ the `device` split is re-checked at runtime so a wrong classification demotes it
 publishing one silently-wrong copy.
 
 **FOCAS is strictly sequential**: one request in flight per socket. Never `Promise.all` FOCAS
-calls. A controller accepts only ~5 concurrent sessions, so the node serialises its own polls
-(`FanucFocasNode`'s queue); a `_recv` timeout destroys the socket, because a partial frame
+calls. A controller accepts only ~5 concurrent sessions, so the node serialises its polls on a
+queue that lives in `FanucConfigNode` — **one queue per device**, so every poll node pointed at
+that controller takes its turn and it only ever sees one session from this flow; a `_recv`
+timeout destroys the socket, because a partial frame
 leaves the stream desynchronised.
 
 ## Per-series differences

@@ -483,6 +483,12 @@ K0.0            one bit of K0</pre>
        deliberately distinguishable.</p>
     <p>The single-value Functions raise instead, so poll one of those if you want a failure to
        surface as a node error.</p>
+    <p>A round that runs past its wall-clock budget stops. <code>All Data</code> leaves the
+       fields it never reached <code>null</code> with <code>{ "error": "poll deadline exceeded" }</code>
+       and no <code>code</code> — again, not a CNC status. A single-value Function that loops (tool
+       life, all axes data, parameters, macro, PMC read, work zero offsets) raises that reason
+       instead, so it never sends a half-read answer. The budget is 30 s, against a measured
+       healthy round of about 1.4 s, so it only fires on a sick controller.</p>
 
     <h3>Dynamic override</h3>
     <p>Set <code>msg.function</code>, <code>msg.subtype</code>, or <code>msg.params</code> to override the configured values at runtime.</p>
@@ -490,7 +496,13 @@ K0.0            one bit of K0</pre>
     <h3>Notes</h3>
     <p>FOCAS is strictly sequential. Each node maintains its own TCP connection per poll cycle.</p>
     <p>The controller accepts only a few concurrent sessions (5 on the machine this was measured
-       against), so a node runs its polls one at a time — a message arriving mid-poll waits its
-       turn instead of colliding. If every session is in use the controller refuses the new one
-       and the node says so, with the raw reply, rather than reporting a generic handshake failure.</p>
+       against), so polls are queued <strong>per device</strong>: the queue lives on the config
+       node, and every node pointed at that controller takes its turn, so the controller only
+       ever sees one session from this flow. Nodes pointed at different controllers run
+       independently — 40 controllers is 40 queues, and the wall-clock is the slowest one.
+       If a session is still refused, every slot is in use on the machine side (another
+       consumer, or a session left behind by a killed process) and the node says so, with the
+       raw reply, rather than reporting a generic handshake failure.</p>
+    <p>On stop or deploy the in-flight connection is destroyed at once and a message still
+       queued for that device is dropped, so a removed node does not keep a session open.</p>
 </script>

@@ -794,6 +794,10 @@ The rules are otherwise unchanged:
   not blank the NC messages and vice versa.
 - Only the other **Functions** (single-value polls) raise. If you want a failure to be visible
   as a node error rather than a degraded payload, poll `Alarm Messages` on its own.
+- A round that runs past its wall-clock budget stops issuing reads; the fields it never
+  reached are `null` with `errors[key] = { "error": "poll deadline exceeded" }` and **no
+  `code`**, because that is not a CNC status. The budget is 30 s (`FANUC_POLL_DEADLINE_MS`
+  overrides it), against a measured healthy round of about 1.4 s.
 
 > **`errors` is additive.** It was added after the fields above and does not change any of
 > them; a consumer written against the earlier shape keeps working. It exists because a
@@ -1053,6 +1057,7 @@ node tools/verify-decoders-offline.js            # no controller needed
 node tools/verify-tier12-offline.js              # no controller needed
 node tools/verify-node-toollife-offline.js       # no controller needed
 node tools/verify-node-alarms-offline.js         # no controller needed
+node tools/verify-node-queue-offline.js          # no controller needed — the per-device queue, the poll deadline, close
 node tools/verify-focas-api.js <ip>              # every reader, with cross-checks
 node tools/verify-axes-vs-sdk.js <ip>            # Axes Data vs the SDK, same second
 node tools/verify-tool-vs-sdk.js <ip>            # tool_life / tool_offsets vs the SDK
@@ -1068,7 +1073,9 @@ node tools/time-all-data.js <ip> [path|all]      # one poll timed, per reader
 
 - **FOCAS is strictly sequential.** Each request must complete before the next is sent on the same TCP connection. This node correctly awaits each response before proceeding.
 - **Connection per poll.** A new TCP connection is opened and cleanly closed for each poll cycle, matching the FOCAS session model.
-- **The controller accepts only a few concurrent sessions** — 5 on the machine this was measured against. Each poll takes one, so polls that overlap are refused, and the node serialises them per node rather than letting a burst collide. A message that arrives while a poll is running waits its turn; nothing is dropped and no second session is opened. Running several nodes on one inject is fine for the same reason, but they queue behind each other.
+- **The controller accepts only a few concurrent sessions** — 5 on the machine this was measured against. Each poll takes one, so polls that overlap are refused. The poll queue lives on the **config node**, so it serialises **per device**: a message that arrives while a poll is running waits its turn, nothing is dropped, and no second session is opened. Two nodes pointed at the *same* controller share that one queue and take turns — they no longer race for the slots, but their polls no longer run in parallel either, so one injection fanning out to both finishes them one after the other. Nodes pointing at *different* controllers are independent: 40 controllers means 40 queues and a wall-clock of the slowest device, not the sum. Size the inject interval against the sum of that one device's polls.
+- **A poll has a wall-clock budget.** One round of `All Data` is 66 reads, and on a sick controller each of them can burn its own 5 s receive timeout — 330 s for one round, with the device's queue held the whole time (640 s for `pmc_read` and its 128-address cap). A round therefore stops after 30 s (`FANUC_POLL_DEADLINE_MS` overrides it): `All Data` leaves the unread fields `null` with `errors[key].error = "poll deadline exceeded"` and **no `code`**, since that is not a CNC status, while a looping single-value Function (`tool_life`, `axes_data: all`, `parameters`, `macro`, `pmc_read`, `work_zero_offsets`) raises the same reason instead of sending a half-read answer. The measured healthy round is 1378–1463 ms (see `tools/time-all-data.js`), so 30 s leaves roughly 20× headroom — including tool-life paging and a 3-path machine.
+- **A poll is closed out, not left running.** On node stop/deploy the in-flight connection is destroyed immediately and any message still queued for that device is dropped rather than opening yet another session.
 - **A refused session says so.** When every slot is in use the controller answers with frame type `0x0103` instead of the usual open response, and the node reports it as `Open refused by controller — every FOCAS session is in use`, with the raw bytes, rather than the generic "Open handshake failed" that made this look like a network fault.
 - The FOCAS wire protocol is reverse-engineered from [`diohpix/pyfanuc`](https://github.com/diohpix/pyfanuc) with several bug fixes applied (valtype-2 unpack, readparam3 fallback guard, statinfo cnctype matching).
 - Wire behaviour is cross-checked against the FANUC FOCAS2 SDK (`docs/FANUC_Focas_API/`) — per-function specs in `Document/SpecE/Misc/`, status codes in `Document/SpecE/ERRCODE.HTM`.

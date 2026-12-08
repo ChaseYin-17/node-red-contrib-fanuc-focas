@@ -81,7 +81,9 @@ CNC answer `EW_SOCKET`.
 accepts only a handful of concurrent sessions (5 on the machine measured here). The frame
 type is not in the SDK, so it is easy to report it as an opaque handshake failure — this
 project did, as *"Open handshake failed"*, which sent the reader after a cable. It is now
-reported as all-sessions-in-use, and the node queues its own polls.
+reported as all-sessions-in-use, and every node pointed at that controller now shares one
+per-device queue, so the flow only ever holds one session on it (`PROJECT_NOTE.md`
+§*One poll queue per device*).
 → `PROJECT_NOTE.md` §*Controller session limits*
 
 **[GOTCHA]** Below the session limit sits a **TCP-level** limit: past roughly 30
